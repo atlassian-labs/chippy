@@ -16,6 +16,7 @@
 
 import { createModuleMapCache, fetchModuleFromPage, type ModuleMapCache } from './module-maps';
 import { busyOwnWork } from '../avalanche/own-work';
+import { createScriptIndex, type ScriptIndex } from './anchor-index';
 import { yieldIfDue } from './page-yield';
 import { referencedNames } from './component-references';
 import {
@@ -189,6 +190,7 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
   const settled = new WeakMap<Fn, ComponentOrigin>();
   const pending = new WeakMap<Fn, Promise<ComponentOrigin>>();
   const lineStarts = new Map<string, number[]>();
+  const indexes = new Map<string, { code: string; index: ScriptIndex }>();
   const located = new WeakMap<Fn, { text: string; found: Occurrence[] }>();
   const referenced = new WeakMap<Fn, Promise<ReadonlySet<string> | null>>();
   const stats = { functions: 0, scripts: 0, resolved: 0 };
@@ -214,6 +216,15 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
     return starts;
   }
 
+  function indexOf(key: string, code: string): ScriptIndex {
+    let entry = indexes.get(key);
+    if (!entry || entry.code !== code) {
+      entry = { code, index: createScriptIndex(code, (work) => busyOwnWork('name-recovery', work)) };
+      indexes.set(key, entry);
+    }
+    return entry.index;
+  }
+
   /**
    * Every occurrence of `text` across the loaded scripts, up to the cap. Only
    * scripts that hold the text have their source maps fetched. Yields to the
@@ -226,16 +237,12 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
       await yieldIfDue();
       const code = await codeOf(script);
       if (!code) continue;
-      const first = busyOwnWork('name-recovery', () => code.indexOf(text));
-      if (first === -1) continue;
+      const offsets = await indexOf(script.key, code).offsetsOf(text, MAX_OCCURRENCES - count);
+      if (offsets.length === 0) continue;
       const module = await mapsFor(script);
       if (!module) continue;
-      busyOwnWork('name-recovery', () => {
-        for (let offset = first; offset !== -1 && count < MAX_OCCURRENCES; offset = code.indexOf(text, offset + text.length)) {
-          count += 1;
-          found.push({ script, module, offset });
-        }
-      });
+      for (const offset of offsets) found.push({ script, module, offset });
+      count += offsets.length;
       if (count >= MAX_OCCURRENCES) break;
     }
     return { found, count };
