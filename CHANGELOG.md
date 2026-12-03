@@ -232,6 +232,18 @@ must stay compatible with the extension version in the store.
 
 ### Fixed
 
+- Production name recovery no longer blocks the page while it runs, and takes
+  a fifth of the time. It searched every loaded script once per component
+  type, and its waits on cached scripts never left the task, so naming a large
+  capture ran as one long frame: 290 ms for 1,500 components over 11 MB of
+  scripts, 680 ms for 4,000 components over 23 MB (`bench/name-recovery.mjs`).
+  Recovery now indexes each script once by the text after every `function`,
+  `class` and `=>`, so a lookup reads the index rather than the script, and it
+  hands the main thread back to the page every 16 ms, behind the page's own
+  queued tasks. The same reads take 82 ms and 134 ms, with no long frames. The
+  work is marked as Chippy's own, and the page's script list is read once per
+  change rather than once per component. Extension 0.5.2.
+
 - `avalanche-timeline` draws a performance entry that started before the
   origin, such as a measure from navigation start, from the origin and says how
   long before it started. Previously its row read `+-112608` and its chart bar
