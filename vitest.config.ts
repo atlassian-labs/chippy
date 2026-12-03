@@ -10,6 +10,7 @@ const browserSuites = [
   'src/__tests__/chippy-proxy.pw.test.ts',
   'src/__tests__/chippy-vite-sources.pw.test.ts',
   'src/__tests__/chippy-extension-armed-reload.pw.test.ts',
+  'src/__tests__/chippy-own-frames.pw.test.ts',
   'src/__tests__/chippy-storybook-addon.pw.test.ts',
   'src/__tests__/chippy-library.pw.test.ts',
   'src/__tests__/chippy-pack.pw.test.ts',

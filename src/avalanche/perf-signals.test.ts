@@ -46,7 +46,7 @@ describe('perfSummary', () => {
       layoutShifts: 3,
       longFrames: 2,
       totalBlockingMs: 170,
-      chippyFrames: { count: 0, blockingMs: 0 },
+      chippyFrames: { count: 0, blockingMs: 0, overlapping: 0, spans: 0 },
       worstFrame: { id: 3, startTime: 90, duration: 210, blockingDuration: 160, commits: [1, 2] },
       interactions: 1,
       worstInteractionMs: 220,
@@ -76,6 +76,21 @@ describe('perfSummary', () => {
       chippyFrames: { count: 1, blockingMs: 160 },
       worstFrame: { id: 4 },
     });
+  });
+
+  it('counts page frames during a Chippy command and the spans recorded since the capture began', () => {
+    // Frame 3 runs during a click (the page's response); frame 4 is unattributed inside a read.
+    const ownWork = [
+      { start: 10, end: 40, label: 'eval-avalanche' },
+      { start: 85, end: 310, label: 'page-click' },
+      { start: 400, end: 480, label: 'eval-avalanche' },
+    ];
+    const during = { ...report, meta: { perf: { enabled: true, windowStart: 50 } as never }, ownWork };
+    expect(perfSummary(during)).toMatchObject({ longFrames: 1, chippyFrames: { count: 1, blockingMs: 10, overlapping: 1, spans: 2 } });
+    const byId = Object.fromEntries(linkPerfEntries(during).map((e) => [e.id, [e.chippy, e.duringChippy]]));
+    expect(byId[3]).toEqual([undefined, 'page-click']);
+    expect(byId[4]).toEqual(['eval-avalanche', undefined]);
+    expect(byId[5]).toEqual([undefined, undefined]);
   });
 });
 

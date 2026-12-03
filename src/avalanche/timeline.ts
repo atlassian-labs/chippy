@@ -44,7 +44,7 @@
 import type { ConsoleEntry, ConsoleLevel, ConsoleSource } from './console-capture';
 import type { NetworkRequest } from './network-capture';
 import { describeGapEnd, idleGaps, MIN_IDLE_GAP_MS, type BusySpan, type IdleGap } from './idle-gaps';
-import { isOwnFrame, type OwnWorkSpan } from './own-work';
+import { classifyFrame, type OwnWorkSpan } from './own-work';
 import type { PerfEntry } from './perf-capture';
 import type { ScreenChange } from './screen-changes';
 import { screenStability, settleMapSvg, type ScreenFrame, type ScreenStability } from './screen-stability';
@@ -141,6 +141,8 @@ export interface TimelinePerf {
   commits: number[];
   /** Long frames: true when Chippy's own work caused the frame; such frames stay out of the blocking totals. */
   chippy?: true;
+  /** Long frames the page caused while a Chippy command was in progress (a stimulus, or a read's wait): the command. */
+  duringChippy?: string;
 }
 export interface TimelineSuspense {
   /** `b<id>` from the detector, or `@<depth>` for reports without boundary ids. */
@@ -553,14 +555,17 @@ function perfLaneOf(
     let label = e.name;
     let value: number | null = null;
     let chippy = false;
+    let duringChippy: string | null = null;
     if (e.entryType === 'long-animation-frame' || e.entryType === 'longtask') {
       kind = 'frame';
       // Long tasks carry no blocking time; count what ran past 50 ms, as total blocking time does.
       value = e.entryType === 'longtask' ? round(Math.max(0, e.duration - 50)) : e.blockingDuration ?? null;
       const script = e.scripts?.[0];
       label = script ? [script.invoker, script.sourceFunctionName, script.sourceURL?.split('/').pop()].filter(Boolean).join(' ') : '';
-      chippy = isOwnFrame(e, ownWork);
-      if (chippy) label = 'Chippy';
+      const owner = classifyFrame(e, ownWork);
+      chippy = owner.own;
+      if (owner.own) label = 'Chippy';
+      else duringChippy = owner.span;
     } else if (e.entryType === 'measure' && e.duration >= 1) kind = 'measure';
     else if (e.entryType === 'measure' || e.entryType === 'mark') {
       if (marks >= maxMarks) { omittedMarks += 1; continue; }
@@ -585,6 +590,7 @@ function perfLaneOf(
       id: e.id, kind, label: label.trim(), start: rel(e.startTime), end: rel(end), durationMs: round(e.duration || 0), value,
       commits: commitStarts.filter((c) => c.start >= e.startTime && c.start <= end).map((c) => c.id),
       ...(chippy && { chippy: true as const }),
+      ...(duringChippy && { duringChippy }),
     });
   }
   return { lane, omittedMarks };
@@ -717,6 +723,11 @@ function renderText(result: TimelineResult): string {
   }
   if (ownFrames.length) {
     header.push(`Chippy's own long frames, left out of the totals: ${ownFrames.length}, ${Math.round(ownFrames.reduce((sum, p) => sum + (p.value ?? 0), 0))}ms blocking.`);
+  }
+  const duringOwn = frames.filter((p) => p.duringChippy);
+  if (duringOwn.length) {
+    const commands = [...new Set(duringOwn.map((p) => p.duringChippy))].join(', ');
+    header.push(`Page long frames during a Chippy command, kept in the totals: ${duringOwn.length} (${commands}).`);
   }
 
   const cs = result.console;

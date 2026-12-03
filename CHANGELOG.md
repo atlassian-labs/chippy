@@ -114,6 +114,24 @@ must stay compatible with the extension version in the store.
   attribution, so the bridge records when each command ran (report `ownWork`).
   Extension 0.5.2.
 
+- Long frames caused by Chippy's own reads are now detected when the page
+  wraps `WebSocket` listeners, and when the frame lists no scripts at all.
+  Previously a page wrapper took the attribution for Chippy's handler, and
+  serializing a result, or a read that ran after the handler returned, fell
+  outside the command's span, so those frames were counted as the page's.
+  Reads also dropped `ownWork` when they serialized the report, so live
+  `perf`, `summary`, and `timeline` reads and exports never saw Chippy's spans
+  at all; reports now carry them. The bridge now marks each synchronous
+  stretch of its own work as busy (the handler, the read, serialization, a
+  snapshot, and production name recovery's source map parsing, naming pass,
+  and second read), and a command's span ends only once its result is sent. Commands that act on the page (`page-click`,
+  `fiber-invoke`, `fiber-schedule-update`, `eval-script`, `reload`,
+  `storybook-force-remount`) never make a frame Chippy's. `chippyFrames` adds
+  `overlapping`, the page's frames that ran during a Chippy command, and
+  `spans`, how many spans of Chippy's work were recorded; perf entries add
+  `chippy` or `duringChippy`, long frame scripts add `startTime`, and the
+  timeline header lists the commands page frames ran during. Extension 0.5.2.
+
 - `fiber-invoke` passes a synthetic event to handlers that read one. An
   argument written as `{"$event": "click"}` (extra fields such as `"key"`
   become event fields) is replaced with a React-style event whose `target` and
