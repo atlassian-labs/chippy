@@ -76,6 +76,19 @@ describe('production names through the page realm', () => {
     ]);
   });
 
+  it('reuses the script list until the page adds a script', () => {
+    const first = listPageScripts();
+    expect(listPageScripts()).toBe(first);
+    const scripts = (globalThis as unknown as { document: { scripts: Array<{ src: string; text?: string }> } }).document.scripts;
+    scripts.push({ src: 'https://app.example.test/assets/late.js' });
+    try {
+      expect(listPageScripts().map((script) => script.key)).toEqual(['inline:0', 'inline:1', 'https://app.example.test/assets/late.js']);
+    } finally {
+      scripts.pop();
+    }
+    expect(listPageScripts()).toHaveLength(2);
+  });
+
   it('shows minified names until the fiber is resolved, then the authored name and definition', async () => {
     const minified = (bundle.exports.ProjectList as { name: string }).name;
     expect(needsComponentOrigin(list)).toBe(true);

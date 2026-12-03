@@ -147,14 +147,50 @@ function consoleForCommit(report, commitId, maxItems = DEFAULT_CONSOLE_TOP) {
 }
 
 // src/avalanche/own-work.ts
-function isOwnFrame(frame, own) {
-  const scripts = frame.scripts ?? [];
-  const pageScriptMs = scripts.reduce((sum, script) => sum + (script.chippy ? 0 : script.duration || 0), 0);
-  if (pageScriptMs * 2 >= frame.duration) return false;
-  if (scripts.some((script) => script.chippy)) return true;
+var STIMULUS_COMMANDS = /* @__PURE__ */ new Set([
+  "page-click",
+  "fiber-invoke",
+  "fiber-schedule-update",
+  "eval-script",
+  "reload",
+  "storybook-force-remount"
+]);
+var STORE = Symbol.for("chippy.ownWork");
+var isStimulusSpan = (span) => STIMULUS_COMMANDS.has(span.label);
+var overlaps = (span, from, to) => span.start < to && span.end > from;
+function coveredMs(spans, from, to) {
+  const parts = spans.filter((span) => overlaps(span, from, to)).map((span) => [Math.max(from, span.start), Math.min(to, span.end)]).sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let reach = from;
+  for (const [start, end] of parts) {
+    const begin = Math.max(start, reach);
+    if (end > begin) total += end - begin;
+    reach = Math.max(reach, end);
+  }
+  return total;
+}
+function classifyFrame(frame, own) {
   const from = frame.startTime;
   const to = frame.startTime + frame.duration;
-  return !!own?.some((span) => span.start < to && span.end > from);
+  const near = (own ?? []).filter((span) => overlaps(span, from, to));
+  const reads = near.filter((span) => !isStimulusSpan(span));
+  const busy = reads.filter((span) => span.busy);
+  const during = (near.find(isStimulusSpan) ?? near.find((span) => !span.busy) ?? near[0])?.label ?? null;
+  if (busy.length && coveredMs(busy, from, to) * 2 >= frame.duration) return { own: true, span: busy[0].label };
+  const scripts = frame.scripts ?? [];
+  let pageScriptMs = 0;
+  for (const script of scripts) {
+    if (script.chippy) continue;
+    const duration = script.duration || 0;
+    const start = typeof script.startTime === "number" ? script.startTime : from;
+    const end = typeof script.startTime === "number" ? script.startTime + duration : to;
+    pageScriptMs += Math.max(0, duration - (busy.length ? coveredMs(busy, start, end) : 0));
+  }
+  if (pageScriptMs * 2 >= frame.duration) return { own: false, span: during };
+  if (near.some(isStimulusSpan)) return { own: false, span: during };
+  if (scripts.some((script) => script.chippy)) return { own: true, span: reads[0]?.label ?? "chippy-script" };
+  if (reads.length) return { own: true, span: reads[0].label };
+  return { own: false, span: during };
 }
 
 // src/avalanche/perf-signals.ts
@@ -163,6 +199,13 @@ var MAX_LINKED_COMMITS = 10;
 var round2 = (value) => Math.round(value * 10) / 10;
 function commitStarts2(report) {
   return Object.entries(report.commitTimings ?? {}).map(([id, timing]) => ({ id: Number(id), start: Number(timing?.startTime) })).filter((c) => Number.isFinite(c.id) && Number.isFinite(c.start)).sort((a, b) => a.start - b.start);
+}
+var isFrame = (e) => e.entryType === "long-animation-frame" || e.entryType === "longtask";
+function ownershipOf(report, entry) {
+  if (!isFrame(entry)) return {};
+  const owner = classifyFrame(entry, report.ownWork);
+  if (!owner.span) return {};
+  return owner.own ? { chippy: owner.span } : { duringChippy: owner.span };
 }
 function linkPerfEntries(report, entries = report.perfEntries ?? []) {
   const commits = commitStarts2(report);
@@ -182,7 +225,8 @@ function linkPerfEntries(report, entries = report.perfEntries ?? []) {
         during: during.slice(0, MAX_LINKED_COMMITS),
         duringCount: during.length,
         before: before ? { commitId: before.id, gapMs: round2(from - before.start) } : null
-      }
+      },
+      ...ownershipOf(report, entry)
     };
   });
 }
@@ -205,10 +249,17 @@ function cumulativeLayoutShift(shifts) {
 }
 function perfSummary(report, entries = report.perfEntries ?? []) {
   const of = (type) => entries.filter((e) => e.entryType === type);
-  const own = (e) => isOwnFrame(e, report.ownWork);
+  const owners = new Map(entries.filter(isFrame).map((e) => [e, classifyFrame(e, report.ownWork)]));
+  const own = (e) => owners.get(e)?.own === true;
   const blockingOf = (e) => e.entryType === "longtask" ? Math.max(0, e.duration - 50) : e.blockingDuration ?? 0;
   const allLong = [...of("long-animation-frame"), ...of("long-animation-frame").length ? [] : of("longtask")];
   const chippyLong = allLong.filter(own);
+  const overlapping = allLong.filter((e) => {
+    const o = owners.get(e);
+    return !!o && !o.own && o.span !== null;
+  }).length;
+  const windowStart = Number(report.meta?.perf?.windowStart);
+  const spans = (report.ownWork ?? []).filter((span) => !Number.isFinite(windowStart) || span.end >= windowStart).length;
   const frames = of("long-animation-frame").filter((e) => !own(e));
   const tasks = of("longtask").filter((e) => !own(e));
   const events = of("event");
@@ -230,7 +281,7 @@ function perfSummary(report, entries = report.perfEntries ?? []) {
     layoutShifts: of("layout-shift").length,
     longFrames: frames.length || tasks.length,
     totalBlockingMs: round2(blocking),
-    chippyFrames: { count: chippyLong.length, blockingMs: round2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)) },
+    chippyFrames: { count: chippyLong.length, blockingMs: round2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)), overlapping, spans },
     worstFrame: worstLinked ? {
       id: worstLinked.id,
       startTime: worstLinked.startTime,
@@ -483,6 +534,9 @@ var VALUE_OF = new Int8Array(128).fill(-1);
 for (let index = 0; index < DIGITS.length; index += 1) {
   VALUE_OF[DIGITS.charCodeAt(index)] = index;
 }
+
+// src/chippy-bridge/page-yield.ts
+var sliceStart = Number.NEGATIVE_INFINITY;
 
 // src/chippy-bridge/component-occurrence.ts
 var IDENTIFIER = "[A-Za-z_$][\\w$]*";
@@ -841,13 +895,16 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts3, rel, max
     let label = e.name;
     let value = null;
     let chippy = false;
+    let duringChippy = null;
     if (e.entryType === "long-animation-frame" || e.entryType === "longtask") {
       kind = "frame";
       value = e.entryType === "longtask" ? round3(Math.max(0, e.duration - 50)) : e.blockingDuration ?? null;
       const script = e.scripts?.[0];
       label = script ? [script.invoker, script.sourceFunctionName, script.sourceURL?.split("/").pop()].filter(Boolean).join(" ") : "";
-      chippy = isOwnFrame(e, ownWork);
-      if (chippy) label = "Chippy";
+      const owner = classifyFrame(e, ownWork);
+      chippy = owner.own;
+      if (owner.own) label = "Chippy";
+      else duringChippy = owner.span;
     } else if (e.entryType === "measure" && e.duration >= 1) kind = "measure";
     else if (e.entryType === "measure" || e.entryType === "mark") {
       if (marks >= maxMarks) {
@@ -880,7 +937,8 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts3, rel, max
       durationMs: round3(e.duration || 0),
       value,
       commits: commitStarts3.filter((c) => c.start >= e.startTime && c.start <= end).map((c) => c.id),
-      ...chippy && { chippy: true }
+      ...chippy && { chippy: true },
+      ...duringChippy && { duringChippy }
     });
   }
   return { lane, omittedMarks };
@@ -993,6 +1051,11 @@ function renderText(result) {
   }
   if (ownFrames.length) {
     header.push(`Chippy's own long frames, left out of the totals: ${ownFrames.length}, ${Math.round(ownFrames.reduce((sum, p2) => sum + (p2.value ?? 0), 0))}ms blocking.`);
+  }
+  const duringOwn = frames.filter((p2) => p2.duringChippy);
+  if (duringOwn.length) {
+    const commands = [...new Set(duringOwn.map((p2) => p2.duringChippy))].join(", ");
+    header.push(`Page long frames during a Chippy command, kept in the totals: ${duringOwn.length} (${commands}).`);
   }
   const cs = result.console;
   if (cs && cs.errors + cs.warnings > 0) {

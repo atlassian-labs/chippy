@@ -282,6 +282,18 @@ describe('perf lane', () => {
     expect(result.text).toContain("Chippy's own long frames, left out of the totals: 1, 150ms blocking.");
   });
 
+  it('marks page long frames that ran during a Chippy command and lists the commands', () => {
+    const perfEntries = [
+      { id: 1, entryType: 'long-animation-frame', name: 'long-animation-frame', startTime: 1090, duration: 130, blockingDuration: 80, scripts: [] },
+    ];
+    const ownWork = [{ start: 1080, end: 1300, label: 'page-click' }];
+    const result = buildTimeline({ ...report, perfEntries, ownWork } as never);
+    if ('error' in result) throw new Error(result.error);
+    expect(result.lanes.perf[0]).toMatchObject({ id: 1, duringChippy: 'page-click' });
+    expect(result.lanes.perf[0].chippy).toBeUndefined();
+    expect(result.text).toContain('Page long frames during a Chippy command, kept in the totals: 1 (page-click).');
+  });
+
   it('draws a measure that started before the origin from the origin, and says so', () => {
     const perfEntries = [{ id: 1, entryType: 'measure', name: 'bundle-ready', startTime: 0, duration: 1484 }];
     const result = buildTimeline({ ...report, perfEntries } as never);

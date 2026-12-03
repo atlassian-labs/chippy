@@ -322,6 +322,85 @@ function isChippyAssetUrl(url) {
     return false;
   }
 }
+const STIMULUS_COMMANDS = /* @__PURE__ */ new Set([
+  "page-click",
+  "fiber-invoke",
+  "fiber-schedule-update",
+  "eval-script",
+  "reload",
+  "storybook-force-remount"
+]);
+const MAX_SPANS = 200;
+const MERGE_GAP_MS = 1;
+const STORE = Symbol.for("chippy.ownWork");
+function store() {
+  const holder = globalThis;
+  if (!Array.isArray(holder[STORE])) holder[STORE] = [];
+  return holder[STORE];
+}
+const round$b = (value) => Math.round(value * 10) / 10;
+function noteOwnWork(start, end, label = "", flags) {
+  const from = Number(start);
+  const to = Number(end);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return;
+  const spans = store();
+  const span = { start: round$b(from), end: round$b(to), label: String(label).slice(0, 60), ...(flags == null ? void 0 : flags.busy) === true && { busy: true } };
+  const last = spans[spans.length - 1];
+  if (span.busy && (last == null ? void 0 : last.busy) && last.label === span.label && span.start >= last.start && span.start - last.end <= MERGE_GAP_MS) {
+    last.end = Math.max(last.end, span.end);
+    return;
+  }
+  spans.push(span);
+  if (spans.length > MAX_SPANS) spans.splice(0, spans.length - MAX_SPANS);
+}
+function ownWorkSince(since = -Infinity) {
+  return store().filter((span) => span.end >= since);
+}
+function busyOwnWork(label, work) {
+  const start = performance.now();
+  try {
+    return work();
+  } finally {
+    noteOwnWork(start, performance.now(), label, { busy: true });
+  }
+}
+const isStimulusSpan = (span) => STIMULUS_COMMANDS.has(span.label);
+const overlaps = (span, from, to) => span.start < to && span.end > from;
+function coveredMs(spans, from, to) {
+  const parts = spans.filter((span) => overlaps(span, from, to)).map((span) => [Math.max(from, span.start), Math.min(to, span.end)]).sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let reach = from;
+  for (const [start, end] of parts) {
+    const begin = Math.max(start, reach);
+    if (end > begin) total += end - begin;
+    reach = Math.max(reach, end);
+  }
+  return total;
+}
+function classifyFrame(frame2, own) {
+  var _a2, _b2;
+  const from = frame2.startTime;
+  const to = frame2.startTime + frame2.duration;
+  const near = (own ?? []).filter((span) => overlaps(span, from, to));
+  const reads = near.filter((span) => !isStimulusSpan(span));
+  const busy = reads.filter((span) => span.busy);
+  const during = ((_a2 = near.find(isStimulusSpan) ?? near.find((span) => !span.busy) ?? near[0]) == null ? void 0 : _a2.label) ?? null;
+  if (busy.length && coveredMs(busy, from, to) * 2 >= frame2.duration) return { own: true, span: busy[0].label };
+  const scripts = frame2.scripts ?? [];
+  let pageScriptMs = 0;
+  for (const script of scripts) {
+    if (script.chippy) continue;
+    const duration = script.duration || 0;
+    const start = typeof script.startTime === "number" ? script.startTime : from;
+    const end = typeof script.startTime === "number" ? script.startTime + duration : to;
+    pageScriptMs += Math.max(0, duration - (busy.length ? coveredMs(busy, start, end) : 0));
+  }
+  if (pageScriptMs * 2 >= frame2.duration) return { own: false, span: during };
+  if (near.some(isStimulusSpan)) return { own: false, span: during };
+  if (scripts.some((script) => script.chippy)) return { own: true, span: ((_b2 = reads[0]) == null ? void 0 : _b2.label) ?? "chippy-script" };
+  if (reads.length) return { own: true, span: reads[0].label };
+  return { own: false, span: during };
+}
 function parseUrl(url, base) {
   try {
     return new URL(url, base);
@@ -352,13 +431,13 @@ function createModuleMapCache(fetchModule) {
     const inline = inlineSourceMapOf(annotation);
     if (inline !== null) {
       stats.maps += 1;
-      return { code, maps: parseSourceMap(inline), sourceBaseUrl: url };
+      return { code, maps: busyOwnWork("name-recovery", () => parseSourceMap(inline)), sourceBaseUrl: url };
     }
     const mapUrl = ((_a2 = parseUrl(annotation, url)) == null ? void 0 : _a2.href) ?? null;
     const text = mapUrl === null ? null : await fetchModule(mapUrl);
     if (text === null || mapUrl === null) return { code, maps: [], sourceBaseUrl: url };
     stats.maps += 1;
-    return { code, maps: parseSourceMap(text), sourceBaseUrl: mapUrl };
+    return { code, maps: busyOwnWork("name-recovery", () => parseSourceMap(text)), sourceBaseUrl: mapUrl };
   }
   function codeOf(url) {
     const cached = codeByUrl.get(url);
@@ -404,6 +483,103 @@ async function fetchModuleFromPage(url) {
   } finally {
     if (timeout !== null) clearTimeout(timeout);
   }
+}
+const SLICE_MS = 16;
+let sliceStart = Number.NEGATIVE_INFINITY;
+function yieldToPage() {
+  if (typeof MessageChannel === "function") {
+    return new Promise((resolve2) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        resolve2();
+      };
+      channel.port2.postMessage(null);
+    });
+  }
+  return new Promise((resolve2) => setTimeout(resolve2, 0));
+}
+async function yieldIfDue(sliceMs = SLICE_MS) {
+  if (performance.now() - sliceStart < sliceMs) return;
+  if (sliceStart !== Number.NEGATIVE_INFINITY) await yieldToPage();
+  sliceStart = performance.now();
+}
+const ANCHORS = ["function", "class", "=>"];
+const KEY_LENGTH = 32;
+const BUILD_CHUNK = 2048;
+function hashAt(code, start) {
+  let hash = 2166136261;
+  const end = Math.min(code.length, start + KEY_LENGTH);
+  for (let at2 = start; at2 < end; at2 += 1) hash = Math.imul(hash ^ code.charCodeAt(at2), 16777619);
+  return hash;
+}
+function anchorOf$1(text) {
+  let best = null;
+  for (const anchor of ANCHORS) {
+    const at2 = text.indexOf(anchor);
+    if (at2 !== -1 && (best === null || at2 < best.at)) best = { anchor, at: at2 };
+  }
+  return best && text.length - best.at >= KEY_LENGTH ? best : null;
+}
+function scanOffsets(code, text, limit) {
+  const offsets = [];
+  for (let at2 = code.indexOf(text); at2 !== -1 && offsets.length < limit; at2 = code.indexOf(text, at2 + text.length)) {
+    offsets.push(at2);
+  }
+  return offsets;
+}
+async function buildPositions(code, anchor, run) {
+  const positions = /* @__PURE__ */ new Map();
+  let at2 = 0;
+  while (at2 !== -1) {
+    await yieldIfDue();
+    at2 = run(() => {
+      let next = code.indexOf(anchor, at2);
+      for (let read2 = 0; next !== -1 && read2 < BUILD_CHUNK; read2 += 1) {
+        const key = hashAt(code, next);
+        const seen = positions.get(key);
+        if (seen === void 0) positions.set(key, next);
+        else if (typeof seen === "number") positions.set(key, [seen, next]);
+        else seen.push(next);
+        next = code.indexOf(anchor, next + anchor.length);
+      }
+      return next;
+    });
+  }
+  return positions;
+}
+function createScriptIndex(code, run = (work) => work()) {
+  const built = /* @__PURE__ */ new Map();
+  function positionsFor(anchor) {
+    let positions = built.get(anchor);
+    if (!positions) {
+      positions = buildPositions(code, anchor, run);
+      built.set(anchor, positions);
+    }
+    return positions;
+  }
+  return {
+    async offsetsOf(text, limit) {
+      const found = anchorOf$1(text);
+      if (!found) return run(() => scanOffsets(code, text, limit));
+      const positions = await positionsFor(found.anchor);
+      return run(() => {
+        const seen = positions.get(hashAt(text, found.at));
+        const offsets = [];
+        if (seen === void 0) return offsets;
+        const candidates = typeof seen === "number" ? [seen] : seen;
+        let end = 0;
+        for (const position of candidates) {
+          if (offsets.length >= limit) break;
+          const start = position - found.at;
+          if (start < end || !code.startsWith(text, start)) continue;
+          offsets.push(start);
+          end = start + text.length;
+        }
+        return offsets;
+      });
+    }
+  };
 }
 const IDENTIFIER$1 = "[A-Za-z_$][\\w$]*";
 const OWN_FUNCTION_NAME = new RegExp(`^(?:async\\s*)?function\\s*\\*?\\s*(${IDENTIFIER$1})\\s*\\(`);
@@ -592,6 +768,7 @@ function createComponentOriginResolver(deps) {
   const settled = /* @__PURE__ */ new WeakMap();
   const pending = /* @__PURE__ */ new WeakMap();
   const lineStarts = /* @__PURE__ */ new Map();
+  const indexes = /* @__PURE__ */ new Map();
   const located = /* @__PURE__ */ new WeakMap();
   const referenced = /* @__PURE__ */ new WeakMap();
   const stats = { functions: 0, scripts: 0, resolved: 0 };
@@ -611,20 +788,27 @@ function createComponentOriginResolver(deps) {
     }
     return starts;
   }
+  function indexOf(key, code) {
+    let entry = indexes.get(key);
+    if (!entry || entry.code !== code) {
+      entry = { code, index: createScriptIndex(code, (work) => busyOwnWork("name-recovery", work)) };
+      indexes.set(key, entry);
+    }
+    return entry.index;
+  }
   async function locateAll(text) {
     const found = [];
     let count = 0;
     for (const script of deps.listScripts()) {
+      await yieldIfDue();
       const code = await codeOf(script);
       if (!code) continue;
-      let offset = code.indexOf(text);
-      if (offset === -1) continue;
+      const offsets = await indexOf(script.key, code).offsetsOf(text, MAX_OCCURRENCES - count);
+      if (offsets.length === 0) continue;
       const module = await mapsFor(script);
       if (!module) continue;
-      for (; offset !== -1 && count < MAX_OCCURRENCES; offset = code.indexOf(text, offset + text.length)) {
-        count += 1;
-        found.push({ script, module, offset });
-      }
+      for (const offset of offsets) found.push({ script, module, offset });
+      count += offsets.length;
       if (count >= MAX_OCCURRENCES) break;
     }
     return { found, count };
@@ -646,8 +830,10 @@ function createComponentOriginResolver(deps) {
     const { found, count } = await locateAll(text);
     if (found.length === 0) return base;
     located.set(fn, { text, found });
-    const named = found.map((occurrence) => nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
-    return combineOccurrences(named, base, count);
+    return busyOwnWork("name-recovery", () => {
+      const named = found.map((occurrence) => nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
+      return combineOccurrences(named, base, count);
+    });
   }
   function unsupported(generatedName, status) {
     return {
@@ -687,12 +873,14 @@ function createComponentOriginResolver(deps) {
       answer = resolve2(fn).then((origin) => {
         const where = located.get(fn);
         if (origin.status !== "resolved" || !origin.name || !where) return null;
-        const names = /* @__PURE__ */ new Set();
-        for (const occurrence of where.found) {
-          const starts = startsOf(occurrence.script.key, occurrence.module.code);
-          for (const name of referencedNames(where.text, occurrence, starts)) names.add(name);
-        }
-        return names;
+        return busyOwnWork("name-recovery", () => {
+          const names = /* @__PURE__ */ new Set();
+          for (const occurrence of where.found) {
+            const starts = startsOf(occurrence.script.key, occurrence.module.code);
+            for (const name of referencedNames(where.text, occurrence, starts)) names.add(name);
+          }
+          return names;
+        });
       }).catch(() => null);
       referenced.set(fn, answer);
     }
@@ -710,9 +898,21 @@ const SCRIPT_PATH = /\.(?:m?js|cjs|jsx|tsx?)$/i;
 function isChippyAsset(url) {
   return url.pathname.startsWith("/__chippy/") || url.protocol === "chrome-extension:" || url.protocol === "moz-extension:";
 }
+let listed = null;
 function listPageScripts() {
-  var _a2, _b2, _c2, _d2;
+  var _a2, _b2, _c2, _d2, _e2;
   const scope = globalThis;
+  let resources = [];
+  try {
+    resources = ((_b2 = (_a2 = scope.performance) == null ? void 0 : _a2.getEntriesByType) == null ? void 0 : _b2.call(_a2, "resource")) ?? [];
+  } catch {
+  }
+  const key = `${(_c2 = scope.location) == null ? void 0 : _c2.href}|${((_e2 = (_d2 = scope.document) == null ? void 0 : _d2.scripts) == null ? void 0 : _e2.length) ?? 0}|${resources.length}`;
+  if ((listed == null ? void 0 : listed.key) !== key) listed = { key, scripts: readPageScripts(scope, resources) };
+  return listed.scripts;
+}
+function readPageScripts(scope, resources) {
+  var _a2, _b2;
   const base = (_a2 = scope.location) == null ? void 0 : _a2.href;
   if (!base) return [];
   const out = [];
@@ -738,12 +938,7 @@ function listPageScripts() {
       out.push({ key: `inline:${index}`, url: base, text: script.text });
     }
   });
-  try {
-    for (const entry of ((_d2 = (_c2 = scope.performance) == null ? void 0 : _c2.getEntriesByType) == null ? void 0 : _d2.call(_c2, "resource")) ?? []) {
-      add(entry.name, entry.initiatorType ?? "");
-    }
-  } catch {
-  }
+  for (const entry of resources) add(entry.name, entry.initiatorType ?? "");
   return out;
 }
 let pageResolver$1 = null;
@@ -858,6 +1053,7 @@ async function warmComponentTypes(candidates, budgetMs = 3e3, resolver = pageCom
       stats.skipped += 1;
       continue;
     }
+    await yieldIfDue();
     const origin = await resolver.resolve(type);
     stats.statuses[origin.status] = (stats.statuses[origin.status] ?? 0) + 1;
     if (origin.status === "resolved") stats.resolved += 1;
@@ -1464,27 +1660,6 @@ function didFiberSelfUpdate(fiber) {
 function isDevelopment() {
   return false;
 }
-const MAX_SPANS = 200;
-const spans = [];
-function noteOwnWork(start, end, label = "") {
-  const from = Number(start);
-  const to = Number(end);
-  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return;
-  spans.push({ start: Math.round(from * 10) / 10, end: Math.round(to * 10) / 10, label: String(label).slice(0, 60) });
-  if (spans.length > MAX_SPANS) spans.splice(0, spans.length - MAX_SPANS);
-}
-function ownWorkSince(since = -Infinity) {
-  return spans.filter((span) => span.end >= since);
-}
-function isOwnFrame(frame2, own) {
-  const scripts = frame2.scripts ?? [];
-  const pageScriptMs = scripts.reduce((sum, script) => sum + (script.chippy ? 0 : script.duration || 0), 0);
-  if (pageScriptMs * 2 >= frame2.duration) return false;
-  if (scripts.some((script) => script.chippy)) return true;
-  const from = frame2.startTime;
-  const to = frame2.startTime + frame2.duration;
-  return !!(own == null ? void 0 : own.some((span) => span.start < to && span.end > from));
-}
 const CS_RESTARTS = 2;
 const CS_UNMOUNTED_COMPONENTS = 8;
 const CS_UNMOUNTED_SUBTREES = 9;
@@ -1657,6 +1832,7 @@ function serializeReport(report) {
     ...report.networkRequests && { networkRequests: report.networkRequests.map((request) => ({ ...request })) },
     ...report.perfEntries && { perfEntries: report.perfEntries.map((entry) => ({ ...entry })) },
     ...report.consoleEntries && { consoleEntries: report.consoleEntries.map((entry) => ({ ...entry })) },
+    ...report.ownWork && { ownWork: report.ownWork.map((span) => ({ ...span })) },
     ...report.screenByCommit && { screenByCommit: report.screenByCommit },
     ...report.domByCommit && { domByCommit: report.domByCommit },
     ...report.hooks && { hooks: report.hooks }
@@ -2913,6 +3089,7 @@ function scriptsOf(raw) {
   return scripts.sort((a, b) => ((b == null ? void 0 : b.duration) ?? 0) - ((a == null ? void 0 : a.duration) ?? 0)).slice(0, MAX_SCRIPTS).map((s) => {
     const sourceURL = typeof (s == null ? void 0 : s.sourceURL) === "string" && s.sourceURL ? cut$1(s.sourceURL) : null;
     return {
+      startTime: typeof (s == null ? void 0 : s.startTime) === "number" ? round$9(s.startTime) : null,
       duration: round$9(s == null ? void 0 : s.duration),
       forcedStyleAndLayoutDuration: typeof (s == null ? void 0 : s.forcedStyleAndLayoutDuration) === "number" ? round$9(s.forcedStyleAndLayoutDuration) : null,
       invoker: typeof (s == null ? void 0 : s.invoker) === "string" && s.invoker ? cut$1(s.invoker) : null,
@@ -4051,13 +4228,13 @@ function diffCommit(root, limit = MAX_DOM_CHANGES_PER_COMMIT, nameOf = getCompon
 function createDomDiffCapture(options = {}, now = () => performance.now(), nameOf = getComponentName) {
   const enabled = options.domDiff !== false && typeof document !== "undefined";
   const byCommit = {};
-  const store = createCommitBudgetStore(byCommit, options.maxDomChanges ?? DEFAULT_MAX_DOM_CHANGES, (diff) => diff.changes.length, DEFAULT_MAX_DOM_CHANGES);
+  const store2 = createCommitBudgetStore(byCommit, options.maxDomChanges ?? DEFAULT_MAX_DOM_CHANGES, (diff) => diff.changes.length, DEFAULT_MAX_DOM_CHANGES);
   function record(commitId, root) {
     if (!enabled) return;
     const started = now();
     const { changes, truncated } = diffCommit(root, MAX_DOM_CHANGES_PER_COMMIT, nameOf);
     if (changes.length === 0) return;
-    store.add(commitId, {
+    store2.add(commitId, {
       changes,
       ...truncated && { truncated: true },
       ms: Math.round((now() - started) * 100) / 100
@@ -4067,8 +4244,8 @@ function createDomDiffCapture(options = {}, now = () => performance.now(), nameO
     enabled,
     byCommit,
     record,
-    reset: store.reset,
-    status: () => store.status()
+    reset: store2.reset,
+    status: () => store2.status()
   };
 }
 const LOCATION_PARENTS = 5;
@@ -4180,11 +4357,11 @@ function nextOwner(owner2) {
 function describeSuspenseLocation(boundary, parents = LOCATION_PARENTS, owners = LOCATION_OWNERS, nameOf = getComponentName, noteName) {
   const fiber = boundary;
   const chain = [];
-  const listed = /* @__PURE__ */ new Map();
+  const listed2 = /* @__PURE__ */ new Map();
   const remember = (f, entry) => {
-    listed.set(f, entry);
+    listed2.set(f, entry);
     const alternate = f.alternate;
-    if (alternate) listed.set(alternate, entry);
+    if (alternate) listed2.set(alternate, entry);
   };
   for (let f = fiber.return, n = 0; f && n < parents; f = f.return) {
     if (!isComponentFiber$1(f.tag)) continue;
@@ -4195,7 +4372,7 @@ function describeSuspenseLocation(boundary, parents = LOCATION_PARENTS, owners =
     n++;
   }
   for (let o = fiber._debugOwner, n = 0; o && n < owners; o = nextOwner(o)) {
-    const seen = listed.get(o);
+    const seen = listed2.get(o);
     if (seen) {
       seen.via = "both";
       n++;
@@ -4243,7 +4420,7 @@ function createRenderTickTracker(options = {}) {
   const now = options.now ?? (() => performance.now());
   const maxSlices = options.maxSlices ?? 32;
   let pending = null;
-  let sliceStart = -1;
+  let sliceStart2 = -1;
   let partialPending = false;
   let lastFailure = null;
   const sources = /* @__PURE__ */ new Map();
@@ -4251,14 +4428,14 @@ function createRenderTickTracker(options = {}) {
   const prepared = /* @__PURE__ */ new WeakMap();
   const trappedInternals = /* @__PURE__ */ new Set();
   function openSlice() {
-    if (sliceStart >= 0) return;
-    sliceStart = now();
+    if (sliceStart2 >= 0) return;
+    sliceStart2 = now();
   }
   function closeSlice() {
-    if (sliceStart < 0) return;
-    const start = sliceStart;
+    if (sliceStart2 < 0) return;
+    const start = sliceStart2;
     const end = now();
-    sliceStart = -1;
+    sliceStart2 = -1;
     const duration = end - start;
     if (!pending) {
       pending = {
@@ -4290,7 +4467,7 @@ function createRenderTickTracker(options = {}) {
       const before = read2();
       if (previous == null ? void 0 : previous.set) previous.set.call(owner2, next);
       else stored = next;
-      if (sliceStart < 0) {
+      if (sliceStart2 < 0) {
         outer = before;
         openSlice();
       } else if (next === outer) {
@@ -4455,7 +4632,7 @@ function createRenderTickTracker(options = {}) {
       releases.clear();
       sources.clear();
       pending = null;
-      sliceStart = -1;
+      sliceStart2 = -1;
       partialPending = false;
     }
   };
@@ -8173,10 +8350,10 @@ function sumByUrl(groups) {
 }
 const MIN_IDLE_GAP_MS = 100;
 const MAX_IDLE_GAPS = 10;
-function idleGaps(spans2, from, until, minMs = MIN_IDLE_GAP_MS, max = MAX_IDLE_GAPS, restarts = []) {
+function idleGaps(spans, from, until, minMs = MIN_IDLE_GAP_MS, max = MAX_IDLE_GAPS, restarts = []) {
   const gaps = [];
   let cursor = from;
-  const events = [...spans2, ...restarts.filter((t) => t > from).map((t) => ({ start: t, end: t, cause: null }))].sort((a, b) => a.start - b.start || Number(a.cause !== null) - Number(b.cause !== null) || b.end - a.end);
+  const events = [...spans, ...restarts.filter((t) => t > from).map((t) => ({ start: t, end: t, cause: null }))].sort((a, b) => a.start - b.start || Number(a.cause !== null) - Number(b.cause !== null) || b.end - a.end);
   for (const span of events) {
     if (span.start > until) break;
     if (span.cause === null) {
@@ -8618,13 +8795,16 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts2, rel, max
     let label = e.name;
     let value = null;
     let chippy = false;
+    let duringChippy = null;
     if (e.entryType === "long-animation-frame" || e.entryType === "longtask") {
       kind = "frame";
       value = e.entryType === "longtask" ? round$4(Math.max(0, e.duration - 50)) : e.blockingDuration ?? null;
       const script = (_a2 = e.scripts) == null ? void 0 : _a2[0];
       label = script ? [script.invoker, script.sourceFunctionName, (_b2 = script.sourceURL) == null ? void 0 : _b2.split("/").pop()].filter(Boolean).join(" ") : "";
-      chippy = isOwnFrame(e, ownWork);
-      if (chippy) label = "Chippy";
+      const owner2 = classifyFrame(e, ownWork);
+      chippy = owner2.own;
+      if (owner2.own) label = "Chippy";
+      else duringChippy = owner2.span;
     } else if (e.entryType === "measure" && e.duration >= 1) kind = "measure";
     else if (e.entryType === "measure" || e.entryType === "mark") {
       if (marks >= maxMarks) {
@@ -8657,7 +8837,8 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts2, rel, max
       durationMs: round$4(e.duration || 0),
       value,
       commits: commitStarts2.filter((c) => c.start >= e.startTime && c.start <= end).map((c) => c.id),
-      ...chippy && { chippy: true }
+      ...chippy && { chippy: true },
+      ...duringChippy && { duringChippy }
     });
   }
   return { lane, omittedMarks };
@@ -8774,6 +8955,11 @@ function renderText(result) {
   if (ownFrames.length) {
     header.push(`Chippy's own long frames, left out of the totals: ${ownFrames.length}, ${Math.round(ownFrames.reduce((sum, p2) => sum + (p2.value ?? 0), 0))}ms blocking.`);
   }
+  const duringOwn = frames.filter((p2) => p2.duringChippy);
+  if (duringOwn.length) {
+    const commands = [...new Set(duringOwn.map((p2) => p2.duringChippy))].join(", ");
+    header.push(`Page long frames during a Chippy command, kept in the totals: ${duringOwn.length} (${commands}).`);
+  }
   const cs = result.console;
   if (cs && cs.errors + cs.warnings > 0) {
     const fe = cs.firstError;
@@ -8855,14 +9041,14 @@ function buildDomDiffView(report, options = {}) {
     const changes = pattern ? diff.changes.filter((change) => pattern.test(searchable(change))) : diff.changes;
     if (changes.length) matched.push({ commitId, diff, changes });
   }
-  const listed = matched.slice(0, top);
+  const listed2 = matched.slice(0, top);
   const startOf = (id) => {
     var _a3, _b3;
     const start = (_b3 = (_a3 = report.commitTimings) == null ? void 0 : _a3[String(id)]) == null ? void 0 : _b3.startTime;
     return typeof start === "number" && Number.isFinite(start) ? start : null;
   };
-  const origin = listed.length ? startOf(listed[0].commitId) : null;
-  const commits = listed.map(({ commitId, diff, changes }) => {
+  const origin = listed2.length ? startOf(listed2[0].commitId) : null;
+  const commits = listed2.map(({ commitId, diff, changes }) => {
     const startTime = startOf(commitId);
     return {
       commitId,
@@ -9016,6 +9202,13 @@ const round$2 = (value) => Math.round(value * 10) / 10;
 function commitStarts(report) {
   return Object.entries(report.commitTimings ?? {}).map(([id, timing]) => ({ id: Number(id), start: Number(timing == null ? void 0 : timing.startTime) })).filter((c) => Number.isFinite(c.id) && Number.isFinite(c.start)).sort((a, b) => a.start - b.start);
 }
+const isFrame = (e) => e.entryType === "long-animation-frame" || e.entryType === "longtask";
+function ownershipOf(report, entry) {
+  if (!isFrame(entry)) return {};
+  const owner2 = classifyFrame(entry, report.ownWork);
+  if (!owner2.span) return {};
+  return owner2.own ? { chippy: owner2.span } : { duringChippy: owner2.span };
+}
 function linkPerfEntries(report, entries = report.perfEntries ?? []) {
   const commits = commitStarts(report);
   return entries.map((entry) => {
@@ -9034,7 +9227,8 @@ function linkPerfEntries(report, entries = report.perfEntries ?? []) {
         during: during.slice(0, MAX_LINKED_COMMITS),
         duringCount: during.length,
         before: before ? { commitId: before.id, gapMs: round$2(from - before.start) } : null
-      }
+      },
+      ...ownershipOf(report, entry)
     };
   });
 }
@@ -9056,11 +9250,22 @@ function cumulativeLayoutShift(shifts) {
   return Math.round(best * 1e4) / 1e4;
 }
 function perfSummary(report, entries = report.perfEntries ?? []) {
+  var _a2, _b2;
   const of = (type) => entries.filter((e) => e.entryType === type);
-  const own = (e) => isOwnFrame(e, report.ownWork);
+  const owners = new Map(entries.filter(isFrame).map((e) => [e, classifyFrame(e, report.ownWork)]));
+  const own = (e) => {
+    var _a3;
+    return ((_a3 = owners.get(e)) == null ? void 0 : _a3.own) === true;
+  };
   const blockingOf = (e) => e.entryType === "longtask" ? Math.max(0, e.duration - 50) : e.blockingDuration ?? 0;
   const allLong = [...of("long-animation-frame"), ...of("long-animation-frame").length ? [] : of("longtask")];
   const chippyLong = allLong.filter(own);
+  const overlapping = allLong.filter((e) => {
+    const o = owners.get(e);
+    return !!o && !o.own && o.span !== null;
+  }).length;
+  const windowStart = Number((_b2 = (_a2 = report.meta) == null ? void 0 : _a2.perf) == null ? void 0 : _b2.windowStart);
+  const spans = (report.ownWork ?? []).filter((span) => !Number.isFinite(windowStart) || span.end >= windowStart).length;
   const frames = of("long-animation-frame").filter((e) => !own(e));
   const tasks = of("longtask").filter((e) => !own(e));
   const events = of("event");
@@ -9082,7 +9287,7 @@ function perfSummary(report, entries = report.perfEntries ?? []) {
     layoutShifts: of("layout-shift").length,
     longFrames: frames.length || tasks.length,
     totalBlockingMs: round$2(blocking),
-    chippyFrames: { count: chippyLong.length, blockingMs: round$2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)) },
+    chippyFrames: { count: chippyLong.length, blockingMs: round$2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)), overlapping, spans },
     worstFrame: worstLinked ? {
       id: worstLinked.id,
       startTime: worstLinked.startTime,
@@ -9775,7 +9980,7 @@ async function evalAvalancheWithNames(command, api2, mod, budgetMs = nameBudgetF
   if (types.length === 0) return first;
   const stats = await warmComponentTypes(types, budgetMs);
   if (!stats) return first;
-  const again = stats.named > 0 ? evalAvalanche(command, api2, mod) : first;
+  const again = stats.named > 0 ? busyOwnWork("eval-avalanche", () => evalAvalanche(command, api2, mod)) : first;
   return { ...again, nameRecovery: stats };
 }
 const GREP_SCOPES = ["props", "state", "debug"];

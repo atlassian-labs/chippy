@@ -39,3 +39,15 @@ otherwise run before paint, so compare Avalanche with React alone on `frame`.
 ```bash
 OPENSSL_CONF=/dev/null node bench/avalanche-stress.mjs 15
 ```
+
+`bench/name-recovery.mjs` measures production name recovery on its own. It
+builds a minified React bundle with a linked source map and many components,
+adds large scripts without components, and exports the capture with names on
+a fresh page per run. It reports the read's wall time, its long animation
+frames, and the longest stretch a macrotask heartbeat on the page waited. It
+needs no servers, only the shipped bundles; `PROFILE=1` adds the top
+self-time functions.
+
+```bash
+node bench/name-recovery.mjs 4000 8 3
+```

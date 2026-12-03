@@ -114,6 +114,25 @@ must stay compatible with the extension version in the store.
   attribution, so the bridge records when each command ran (report `ownWork`).
   Extension 0.5.2.
 
+- Long frames caused by Chippy's own reads are now detected when the page
+  wraps `WebSocket` listeners, and when the frame lists no scripts at all.
+  Previously a page wrapper took the attribution for Chippy's handler, and
+  serializing a result, or a read that ran after the handler returned, fell
+  outside the command's span, so those frames were counted as the page's.
+  Reads also dropped `ownWork` when they serialized the report, so live
+  `perf`, `summary`, and `timeline` reads and exports never saw Chippy's spans
+  at all; reports now carry them. The bridge now marks each synchronous
+  stretch of its own work as busy (the handler, the read, serialization, a
+  snapshot, and production name recovery's source map parsing, naming pass,
+  and second read), and a command's span ends only once its result is sent.
+  Commands that act on the page (`page-click`, `fiber-invoke`,
+  `fiber-schedule-update`, `eval-script`, `reload`, `storybook-force-remount`)
+  never make a frame Chippy's. `chippyFrames` adds `overlapping`, the page's
+  frames that ran during a Chippy command, and `spans`, how many spans of
+  Chippy's work were recorded; perf entries add `chippy` or `duringChippy`,
+  long frame scripts add `startTime`, and the timeline header lists the
+  commands page frames ran during. Extension 0.5.2.
+
 - `fiber-invoke` passes a synthetic event to handlers that read one. An
   argument written as `{"$event": "click"}` (extra fields such as `"key"`
   become event fields) is replaced with a React-style event whose `target` and
@@ -212,6 +231,18 @@ must stay compatible with the extension version in the store.
   loaded Chippy.
 
 ### Fixed
+
+- Production name recovery no longer blocks the page while it runs, and takes
+  a fifth of the time. It searched every loaded script once per component
+  type, and its waits on cached scripts never left the task, so naming a large
+  capture ran as one long frame: 290 ms for 1,500 components over 11 MB of
+  scripts, 680 ms for 4,000 components over 23 MB (`bench/name-recovery.mjs`).
+  Recovery now indexes each script once by the text after every `function`,
+  `class` and `=>`, so a lookup reads the index rather than the script, and it
+  hands the main thread back to the page every 16 ms, behind the page's own
+  queued tasks. The same reads take 82 ms and 134 ms, with no long frames. The
+  work is marked as Chippy's own, and the page's script list is read once per
+  change rather than once per component. Extension 0.5.2.
 
 - `avalanche-timeline` draws a performance entry that started before the
   origin, such as a measure from navigation start, from the origin and says how

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { clearOwnWork, isOwnFrame, noteOwnWork, ownWorkSince } from './own-work';
+import { busyOwnWork, classifyFrame, clearOwnWork, isOwnFrame, noteOwnWork, ownWorkSince } from './own-work';
 
 const span = [{ start: 100, end: 400, label: 'eval-avalanche' }];
 const page = (duration: number) => ({ duration, chippy: undefined });
@@ -33,4 +33,57 @@ describe('own work', () => {
   it('trusts scripts the browser attributed to Chippy without a span', () => {
     expect(isOwnFrame({ startTime: 500, duration: 100, scripts: [{ duration: 90, chippy: true }] }, undefined)).toBe(true);
   });
+
+  it("counts a frame the page's listener wrapper ran as Chippy's when busy spans cover it", () => {
+    // A page that wraps WebSocket listeners: the browser names the page's wrapper for the whole frame.
+    const wrapper = { duration: 410, startTime: 1005, invoker: 'WebSocket.onmessage' };
+    const own = [
+      { start: 1000, end: 1600, label: 'eval-avalanche' },
+      { start: 1005, end: 1400, label: 'eval-avalanche', busy: true as const },
+    ];
+    expect(classifyFrame({ startTime: 1000, duration: 427, scripts: [wrapper] }, own)).toEqual({ own: true, span: 'eval-avalanche' });
+    // Without busy spans the wrapper's time reads as the page's.
+    expect(classifyFrame({ startTime: 1000, duration: 427, scripts: [wrapper] }, own.slice(0, 1))).toEqual({ own: false, span: 'eval-avalanche' });
+  });
+
+  it("counts an unattributed frame inside a read as Chippy's, and names the read", () => {
+    expect(classifyFrame({ startTime: 2000, duration: 317, scripts: [] }, [{ start: 1990, end: 2400, label: 'eval-avalanche' }]))
+      .toEqual({ own: true, span: 'eval-avalanche' });
+  });
+
+  it('keeps page script time outside busy spans as the page\'s', () => {
+    // Chippy's busy stretch covers 40 ms; the page's script ran 160 ms after it in the same frame.
+    const own = [{ start: 1000, end: 1040, label: 'result', busy: true as const }, { start: 990, end: 1300, label: 'eval-avalanche' }];
+    const frame = { startTime: 1000, duration: 200, scripts: [{ duration: 160, startTime: 1040 }] };
+    expect(classifyFrame(frame, own)).toEqual({ own: false, span: 'eval-avalanche' });
+  });
+
+  it("leaves frames during a stimulus to the page, even without attribution or inside the handler's busy span", () => {
+    const click = [{ start: 500, end: 900, label: 'page-click' }, { start: 500, end: 800, label: 'page-click', busy: true as const }];
+    expect(classifyFrame({ startTime: 520, duration: 250, scripts: [] }, click)).toEqual({ own: false, span: 'page-click' });
+    // A read running beside the stimulus does not claim it.
+    expect(classifyFrame({ startTime: 520, duration: 250, scripts: [] }, [...click, { start: 400, end: 1000, label: 'eval-avalanche' }]))
+      .toEqual({ own: false, span: 'page-click' });
+  });
+
+  it('keeps busy flags only when set and shares the ring across runtime copies', () => {
+    noteOwnWork(1, 2, 'result', { busy: true });
+    noteOwnWork(3, 4, 'eval-avalanche', { busy: 'yes' });
+    const shared = (globalThis as unknown as Record<symbol, unknown[]>)[Symbol.for('chippy.ownWork')];
+    expect(shared).toEqual([{ start: 1, end: 2, label: 'result', busy: true }, { start: 3, end: 4, label: 'eval-avalanche' }]);
+    shared.push({ start: 5, end: 6, label: 'snapshot' });
+    expect(ownWorkSince(5)).toEqual([{ start: 5, end: 6, label: 'snapshot' }]);
+  });
+
+  it('merges back-to-back busy spans of one kind and times busy work', () => {
+    noteOwnWork(10, 12, 'name-recovery', { busy: true });
+    noteOwnWork(12.5, 14, 'name-recovery', { busy: true });
+    noteOwnWork(20, 21, 'name-recovery', { busy: true });
+    noteOwnWork(21, 22, 'result', { busy: true });
+    expect(ownWorkSince().map((s) => [s.start, s.end, s.label])).toEqual([[10, 14, 'name-recovery'], [20, 21, 'name-recovery'], [21, 22, 'result']]);
+    expect(busyOwnWork('eval-avalanche', () => 42)).toBe(42);
+    expect(() => busyOwnWork('eval-avalanche', () => { throw new Error('read failed'); })).toThrow('read failed');
+    expect(ownWorkSince().slice(-1)[0]).toMatchObject({ label: 'eval-avalanche', busy: true });
+  });
 });
+

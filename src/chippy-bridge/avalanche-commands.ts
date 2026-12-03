@@ -11,6 +11,7 @@
 
 import { hookStepsAt } from '../avalanche/avalanche-hooks';
 import { warmComponentTypes, type NameRecoveryStats } from './component-origin';
+import { busyOwnWork } from '../avalanche/own-work';
 import { componentNamesIn, nameTokensIn } from './component-name-tokens';
 import type { ComponentRename } from '../avalanche/rendered-names';
 import { networkByCommit, networkView, type CommitNetwork } from '../avalanche/network-signals';
@@ -682,6 +683,7 @@ export async function evalAvalancheWithNames(
   if (types.length === 0) return first;
   const stats = await warmComponentTypes(types, budgetMs);
   if (!stats) return first;
-  const again = stats.named > 0 ? evalAvalanche(command, api, mod) : first;
+  // The rerun runs after the awaits above, outside the command's handler.
+  const again = stats.named > 0 ? busyOwnWork('eval-avalanche', () => evalAvalanche(command, api, mod)) : first;
   return { ...again, nameRecovery: stats };
 }
