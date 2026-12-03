@@ -68,7 +68,7 @@ function openBridge() {
   return { dom, win, socket, command, resultFor };
 }
 
-describe('page bridge raw Avalanche results', () => {
+describe('page bridge Avalanche results', () => {
   let close: (() => void) | null = null;
   afterEach(() => { close?.(); close = null; });
 
@@ -100,4 +100,29 @@ describe('page bridge raw Avalanche results', () => {
     command('export', 'after-close');
     expect(JSON.parse(await resultFor('after-close'))).toMatchObject({ requestId: 'after-close', result: LARGE });
   });
+
+  it("times a read from receipt until its result is sent and marks Chippy's synchronous work busy", async () => {
+    const { dom, win, socket, command, resultFor } = openBridge();
+    close = () => { win.__CHIPPY.pageBridge.destroy(); dom.window.close(); };
+    const spans: Array<{ start: number; end: number; label: string; busy: boolean }> = [];
+    win.__AVALANCHE__.bridge.noteOwnWork = (start: number, end: number, label: string, flags?: { busy?: boolean }) => {
+      spans.push({ start, end, label, busy: flags?.busy === true });
+    };
+    socket.emit('message', { type: 'connected', clientId: 'c1' });
+
+    command('export', 'read');
+    await resultFor('read');
+    const read = spans.filter((s) => s.label !== 'snapshot');
+    // The handler, then the read itself (after the handler returned), serialization, and the command as a whole.
+    expect(read.map((s) => [s.label, s.busy])).toEqual([
+      ['eval-avalanche', true],
+      ['result', true],
+      ['eval-avalanche', false],
+      ['eval-avalanche', true],
+    ]);
+    const [handler, result, whole] = read;
+    expect(whole.start).toBe(handler.start);
+    expect(whole.end).toBeGreaterThanOrEqual(result.end);
+  });
 });
+

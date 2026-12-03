@@ -15,6 +15,7 @@
  */
 
 import { createModuleMapCache, fetchModuleFromPage, type ModuleMapCache } from './module-maps';
+import { busyOwnWork } from '../avalanche/own-work';
 import { referencedNames } from './component-references';
 import {
   lineStartsOf,
@@ -247,9 +248,11 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
     const { found, count } = await locateAll(text);
     if (found.length === 0) return base;
     located.set(fn, { text, found });
-    const named = found.map((occurrence) =>
-      nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
-    return combineOccurrences(named, base, count);
+    return busyOwnWork('name-recovery', () => {
+      const named = found.map((occurrence) =>
+        nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
+      return combineOccurrences(named, base, count);
+    });
   }
 
   function unsupported(generatedName: string | null, status: OriginStatus): ComponentOrigin {

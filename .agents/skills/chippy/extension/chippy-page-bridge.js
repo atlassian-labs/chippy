@@ -481,13 +481,25 @@
 
   // ─── Own-work spans ──────────────────────────────────────────────────────
   // Chrome leaves extension scripts out of long animation frame attribution,
-  // so Avalanche cannot tell a frame Chippy caused from the page's own. Each
-  // command is timed from receipt to its result, and each snapshot, so the
-  // perf summary can leave those frames out.
+  // and a page that wraps WebSocket listeners gets Chippy's handler attributed
+  // to its own wrapper, so Avalanche cannot tell a frame Chippy caused from
+  // the page's own. Each command is timed from receipt until its result is
+  // sent (it may wait), and each synchronous stretch of Chippy's code is
+  // marked busy: the handler, a result read, serialization, a snapshot. The
+  // perf summary leaves frames inside those spans out of the page's metrics.
   const pendingCommandStarts = new Map();
 
-  function noteOwnWork(start, label) {
-    try { getBridge()?.noteOwnWork?.(start, performance.now(), label); } catch (e) {}
+  function noteOwnWork(start, label, busy) {
+    try { getBridge()?.noteOwnWork?.(start, performance.now(), label, busy ? { busy: true } : undefined); } catch (e) {}
+  }
+
+  function busyWork(label, work) {
+    const at = performance.now();
+    try {
+      return work();
+    } finally {
+      noteOwnWork(at, label, true);
+    }
   }
 
   function noteResultSent(message) {
@@ -498,23 +510,34 @@
     noteOwnWork(started.at, started.type);
   }
 
-  function runTimedCommand(command) {
-    const at = performance.now();
+  function runTimedCommand(command, receivedAt) {
+    const at = typeof receivedAt === 'number' ? receivedAt : performance.now();
+    const type = String(command?.type || '');
     const requestId = command && command.requestId;
     if (requestId) {
-      pendingCommandStarts.set(requestId, { at, type: String(command.type || '') });
+      pendingCommandStarts.set(requestId, { at, type });
       // A command that never answers must not keep its start forever.
       if (pendingCommandStarts.size > 50) pendingCommandStarts.delete(pendingCommandStarts.keys().next().value);
     }
     try {
       handleCommand(command);
     } finally {
-      if (!requestId) noteOwnWork(at, String(command?.type || ''));
+      noteOwnWork(at, type, true);
     }
   }
 
   function send(message) {
-    noteResultSent(message);
+    // Serializing a large result is Chippy's work too: time it, and end the
+    // command's span only once the result has left.
+    if (!message || !message.requestId) return sendNow(message);
+    try {
+      return busyWork('result', () => sendNow(message));
+    } finally {
+      noteResultSent(message);
+    }
+  }
+
+  function sendNow(message) {
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
     if (sendRawResult(message)) return true;
     let text;
@@ -561,7 +584,7 @@
     try {
       return publishSnapshotNow(reason);
     } finally {
-      noteOwnWork(startedAt, 'snapshot');
+      noteOwnWork(startedAt, 'snapshot', true);
     }
   }
 
@@ -1013,7 +1036,8 @@
           ? b.evalAvalancheWithNames(command, getAvalancheApi(), getAvalancheModule())
           : null;
         Promise.resolve(named).catch(() => null).then((result) => {
-          send({ type: 'eval-avalanche-result', clientId, requestId, result: result || evalAvalanche(command) });
+          // The read runs here, after the handler returned: mark it busy.
+          busyWork('eval-avalanche', () => send({ type: 'eval-avalanche-result', clientId, requestId, result: result || evalAvalanche(command) }));
           // The panel shows whether Avalanche is installed.
           if (['install', 'uninstall', 'reset', 'clear'].includes(String(command.action))) notifyRecording();
         });
@@ -1910,6 +1934,8 @@
     });
 
     socket.addEventListener('message', (event) => {
+      // Parsing a command is part of Chippy's work on it.
+      const receivedAt = performance.now();
       try {
         const payload = JSON.parse(event.data);
         if (payload.type === 'connected') {
@@ -1917,7 +1943,7 @@
           helperAcceptsRawResults = payload.rawResults === true;
         }
         if (payload.type === 'command') {
-          runTimedCommand(payload.command);
+          runTimedCommand(payload.command, receivedAt);
         }
       } catch (e) {
         console.error('[chippy-bridge] message parse error:', e?.message || e);

@@ -49,6 +49,8 @@ export interface PerfCaptureOptions {
 }
 
 export interface PerfScript {
+  /** When the script started, on the `performance.now()` clock; null in reports recorded before it was kept. */
+  startTime: number | null;
   duration: number;
   forcedStyleAndLayoutDuration: number | null;
   invoker: string | null;
@@ -158,6 +160,7 @@ function scriptsOf(raw: RawEntry): PerfScript[] {
     .map((s) => {
       const sourceURL = typeof s?.sourceURL === 'string' && s.sourceURL ? cut(s.sourceURL) : null;
       return {
+        startTime: typeof s?.startTime === 'number' ? round(s.startTime) : null,
         duration: round(s?.duration),
         forcedStyleAndLayoutDuration: typeof s?.forcedStyleAndLayoutDuration === 'number' ? round(s.forcedStyleAndLayoutDuration) : null,
         invoker: typeof s?.invoker === 'string' && s.invoker ? cut(s.invoker) : null,

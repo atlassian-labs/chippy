@@ -154,11 +154,11 @@ describe('shapePerfEntry', () => {
       entryType: 'long-animation-frame', name: 'long-animation-frame', startTime: 10, duration: 120, blockingDuration: 70, renderStart: 100, styleAndLayoutStart: 110,
       scripts: [
         { duration: 5, invoker: 'small', sourceURL: 'https://app.test/a.js', sourceCharPosition: -1 },
-        { duration: 90, invoker: 'MessagePort.onmessage', invokerType: 'event-listener', sourceURL: 'https://app.test/b.js', sourceFunctionName: 'flush', sourceCharPosition: 42, forcedStyleAndLayoutDuration: 31 },
+        { duration: 90, invoker: 'MessagePort.onmessage', invokerType: 'event-listener', sourceURL: 'https://app.test/b.js', sourceFunctionName: 'flush', sourceCharPosition: 42, forcedStyleAndLayoutDuration: 31, startTime: 20.04 },
       ],
     });
     expect(shaped).toMatchObject({ blockingDuration: 70, renderStart: 100, styleAndLayoutStart: 110 });
-    expect(shaped?.scripts?.map((s) => [s.invoker, s.duration, s.sourceCharPosition])).toEqual([['MessagePort.onmessage', 90, 42], ['small', 5, null]]);
+    expect(shaped?.scripts?.map((s) => [s.invoker, s.duration, s.sourceCharPosition, s.startTime])).toEqual([['MessagePort.onmessage', 90, 42, 20], ['small', 5, null, null]]);
     expect(shaped?.scripts?.[0].forcedStyleAndLayoutDuration).toBe(31);
   });
 
