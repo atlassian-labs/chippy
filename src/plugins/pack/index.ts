@@ -4,20 +4,37 @@
  *
  * A pack becomes a plugin with the same id and is enabled at once, because a
  * pack is only ever present when someone deliberately injected it. A pack
- * whose id matches a registered plugin replaces that plugin.
+ * whose id matches a registered plugin replaces that plugin. A pack whose
+ * `matches` do not fit the page is listed with `skipped: 'url'` and nothing of
+ * it runs (see ./matches for why the scope is checked once).
  */
 
 import { enablePlugins, registerPlugin } from '../index';
 import { compileComponents } from './components';
+import { type PackMatch, packFitsUrl } from './matches';
 import { compileScripts } from './scripts';
-import { type ChippyPack, parsePack } from './spec';
+import { readPack } from './spec';
+import { CHIPPY_VERSION, needsNewerChippy } from './versions';
 
-export type { ChippyPack, PackComponentRule, PackLabelRule, PackScripts, PackValueRef } from './spec';
-export { parsePack } from './spec';
+export type { ChippyPack, PackComponentRule, PackLabelRule, PackMatch, PackReadResult, PackScripts, PackValueRef } from './spec';
+export { parsePack, readPack } from './spec';
+export { CHIPPY_VERSION, PACK_SCHEMA_VERSION } from './versions';
 
 export type PackStatus = {
   id: string;
   label: string;
+  /** `url` when the pack's `matches` do not fit the page, so nothing of it runs; otherwise null. */
+  skipped: 'url' | null;
+  /** The pages the pack is for; null when it runs on every page. */
+  matches: PackMatch[] | null;
+  schemaVersion: number | null;
+  minChippy: string | null;
+  /** True when the running Chippy is older than `minChippy`; the pack still loads. */
+  needsNewerChippy: boolean;
+  /** Keys this Chippy does not read, as paths such as `components[1].newKey`; the rest of the pack loaded. */
+  skippedKeys: string[];
+  /** What reading or scoping the pack left out, one line each. */
+  warnings: string[];
   /** How an agent reads this pack's data. */
   instructions: string | null;
   /** Boundary kinds the pack's component rules add. */
@@ -41,12 +58,38 @@ export type PackStatus = {
 
 export type PackLoadResult = { ok: true; pack: PackStatus } | { ok: false; error: string };
 
+/** What a pack's status says before anything of it runs. */
+type PackDescription = Omit<PackStatus, 'kinds' | 'extensions' | 'compileErrors' | 'initErrors'>;
+
 /** `unregister` runs the pack's onInit cleanups and returns what they threw. */
 const packs = new Map<string, { status: PackStatus; unregister: () => string[] }>();
 
-/** Validate, compile, register, and enable one pack. Throws on an invalid pack. */
+function currentUrl(): string | null {
+  return typeof location === 'undefined' ? null : location.href;
+}
+
+/**
+ * Validate, compile, register, and enable one pack. Throws on an invalid pack.
+ * A pack whose `matches` do not fit the page replaces a same-id pack but runs
+ * nothing, and is listed with `skipped: 'url'`.
+ */
 export function registerPack(input: unknown): PackStatus {
-  const pack: ChippyPack = parsePack(input);
+  const { pack, skippedKeys, warnings } = readPack(input);
+  const tooOld = needsNewerChippy(pack.minChippy);
+  if (tooOld) warnings.push(`expects Chippy ${pack.minChippy} or newer; this is ${CHIPPY_VERSION}, so some of it may not work`);
+  const described: PackDescription = {
+    id: pack.id,
+    label: pack.label ?? pack.id,
+    skipped: null,
+    matches: pack.matches ?? null,
+    schemaVersion: pack.schemaVersion ?? null,
+    minChippy: pack.minChippy ?? null,
+    needsNewerChippy: tooOld,
+    skippedKeys,
+    warnings,
+    instructions: pack.instructions ?? null,
+  };
+  if (!packFitsUrl(pack.matches, currentUrl())) return recordSkipped(described);
   const contextProvider = compileComponents(pack) ?? undefined;
   const { extensions, hooks, compileErrors } = compileScripts(pack);
   // A replaced pack cleans up first, so the new onInit sees a page without it.
@@ -70,9 +113,7 @@ export function registerPack(input: unknown): PackStatus {
   });
   enablePlugins([pack.id]);
   const status: PackStatus = {
-    id: pack.id,
-    label: pack.label ?? pack.id,
-    instructions: pack.instructions ?? null,
+    ...described,
     kinds: (contextProvider?.kinds ?? []).map((kind) => kind.kind),
     extensions: extensions.map(({ id, name }) => ({
       name,
@@ -103,6 +144,18 @@ export function registerPack(input: unknown): PackStatus {
   return status;
 }
 
+/** List a pack whose `matches` do not fit the page, after unloading a same-id pack. */
+function recordSkipped(described: PackDescription): PackStatus {
+  const initErrors = packs.get(described.id)?.unregister() ?? [];
+  const status: PackStatus = { ...described, skipped: 'url', kinds: [], extensions: [], compileErrors: [], initErrors };
+  const unregister = () => {
+    packs.delete(status.id);
+    return [];
+  };
+  packs.set(status.id, { status, unregister });
+  return status;
+}
+
 function messageOf(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
@@ -127,6 +180,7 @@ export function unregisterPack(id: string): boolean {
   return true;
 }
 
+/** Every pack registered on this page, including the ones `matches` skipped. */
 export function listPacks(): PackStatus[] {
   return [...packs.values()].map((entry) => ({ ...entry.status }));
 }
