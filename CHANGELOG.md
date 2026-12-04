@@ -232,6 +232,11 @@ must stay compatible with the extension version in the store.
 
 ### Fixed
 
+- A long frame Chippy caused is named by the busy span that covers most of it
+  (perf entry `chippy`). Previously it took the first busy span recorded, which
+  for a slow read could be the short `result` span of the send inside it
+  rather than `eval-avalanche`.
+  
 - Avalanche counts only what a deletion removes. When one child left while its
   siblings stayed mounted, the unmount walk followed the deleted fiber's
   sibling link into the live siblings after it, so `unmountedComponents`,
