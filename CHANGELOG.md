@@ -28,6 +28,19 @@ must stay compatible with the extension version in the store.
 
 ### Added
 
+- Packs can be scoped to pages with `matches: [{ origin?, path? }]`, where
+  `origin` is exact and `path` is a regular expression tested against the
+  page's path. A pack whose `matches` do not fit is not initialized and is
+  listed in `status().packs` with `skipped: "url"`. The scope is checked when
+  the pack registers, not on single-page-app route changes.
+- Packs load on older Chippy versions. A key Chippy does not read is left out
+  and listed in `status().packs[].skippedKeys`, with a line in `warnings`; a
+  malformed value of a known key still rejects the pack. Optional
+  `schemaVersion` and `minChippy` say which format and Chippy version a pack
+  expects; a pack whose `minChippy` is newer than the running Chippy still
+  loads and reports `needsNewerChippy: true`. `status().chippyVersion` reports
+  the running version.
+
 - `avalanche-timeline` reports `perceived.firstResponse` and
   `perceived.idleGaps`: stretches after the action with no request, long
   frame, or render, and what ended each. They measure debounce and timer

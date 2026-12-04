@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { version as packageVersion } from '../../package.json';
 import { TEST_METRICS_SLOT, createSlotCommitMetricsAdapter } from '../avalanche/test-support/slot-commit-metrics-adapter';
 
 const gatePlugin = { id: 'gate', contextProvider: { id: 'gate', describe: () => null } };
@@ -199,5 +200,51 @@ describe('src/iife.ts startup behavior', () => {
     expect((globalThis as any).__AVALANCHE__.status().installed).toBe(true);
     // Our own exported API should still be available.
     expect(mod.default).toBeTruthy();
+  });
+
+  it('reports scoping, versioning, and skipped keys for startup packs in status().packs', async () => {
+    delete (globalThis as any).__AVALANCHE__;
+    (globalThis as any).__CHIPPY_STARTUP_CONFIG = {
+      packs: [
+        { id: 'elsewhere', matches: [{ origin: 'https://other.example.com' }], avalancheExtensions: { slot: { onStep: 'return 1;' } } },
+        { id: 'newer', schemaVersion: 2, minChippy: '999.0.0', futureKey: true, instructions: 'read me' },
+      ],
+    };
+    const mod = await import('../iife');
+    try {
+      const status = mod.default.status();
+      expect(status.chippyVersion).toBe(packageVersion);
+      const [elsewhere, newer] = status.packs;
+      expect(elsewhere).toEqual({
+        id: 'elsewhere',
+        label: 'elsewhere',
+        skipped: 'url',
+        matches: [{ origin: 'https://other.example.com' }],
+        schemaVersion: null,
+        minChippy: null,
+        needsNewerChippy: false,
+        skippedKeys: [],
+        warnings: [],
+        instructions: null,
+        extensions: [],
+        compileErrors: [],
+        initErrors: [],
+      });
+      expect(newer).toMatchObject({
+        id: 'newer',
+        skipped: null,
+        matches: null,
+        schemaVersion: 2,
+        minChippy: '999.0.0',
+        needsNewerChippy: true,
+        skippedKeys: ['futureKey'],
+        instructions: 'read me',
+      });
+      expect(newer.warnings).toHaveLength(3);
+      expect((globalThis as any).__CHIPPY_PACK_RESULTS__.map((result: any) => result.ok)).toEqual([true, true]);
+    } finally {
+      for (const id of ['elsewhere', 'newer']) mod.default.unregisterPack(id);
+      delete (globalThis as any).__CHIPPY_PACK_RESULTS__;
+    }
   });
 });
