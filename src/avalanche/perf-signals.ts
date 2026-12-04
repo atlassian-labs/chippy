@@ -11,7 +11,7 @@
  * temporal proximity, not proof of cause.
  */
 
-import { isOwnFrame, type OwnWorkSpan } from './own-work';
+import { classifyFrame, type OwnWorkSpan } from './own-work';
 import type { PerfCaptureStatus, PerfEntry, PerfEntryType } from './perf-capture';
 
 export const DEFAULT_PERF_TOP = 20;
@@ -32,7 +32,13 @@ export interface PerfCommitLinks {
   before: { commitId: number; gapMs: number } | null;
 }
 
-export type LinkedPerfEntry = PerfEntry & { commits: PerfCommitLinks };
+export type LinkedPerfEntry = PerfEntry & {
+  commits: PerfCommitLinks;
+  /** Long frames Chippy caused: the command or snapshot that did. */
+  chippy?: string;
+  /** Page long frames that ran while a Chippy command was in progress, such as a stimulus or a read's wait. */
+  duringChippy?: string;
+};
 
 export interface PerfSummary {
   /** Largest session window of layout shifts without recent input (gap < 1 s, window < 5 s). */
@@ -42,8 +48,16 @@ export interface PerfSummary {
   longFrames: number;
   /** Sum of long animation frame blocking time, or long task time over 50 ms where frames are unsupported, without Chippy's own frames. */
   totalBlockingMs: number;
-  /** Long frames Chippy's own work caused (bridge commands, snapshots), left out of the metrics above. */
-  chippyFrames: { count: number; blockingMs: number };
+  /**
+   * Long frames Chippy's own work caused (result reads, serialization, name
+   * recovery, snapshots), left out of the metrics above. `overlapping` counts
+   * the page's long frames, kept in the metrics, that ran while a Chippy
+   * command was in progress: a stimulus such as `page-click` or `eval-script`,
+   * or a read waiting on the network. `spans` is how many spans of Chippy's
+   * work the report holds since the capture began; 0 beside long frames means
+   * the runtime recorded none, so Chippy could not tell its frames apart.
+   */
+  chippyFrames: { count: number; blockingMs: number; overlapping: number; spans: number };
   /** The page's long frame with the most blocking time. */
   worstFrame: { id: number; startTime: number; duration: number; blockingDuration: number; commits: number[] } | null;
   /** Interactions with at least one event of 16 ms or more. */
@@ -67,6 +81,15 @@ function commitStarts(report: ReportLike): Array<{ id: number; start: number }> 
     .sort((a, b) => a.start - b.start);
 }
 
+const isFrame = (e: PerfEntry) => e.entryType === 'long-animation-frame' || e.entryType === 'longtask';
+
+function ownershipOf(report: ReportLike, entry: PerfEntry): { chippy?: string; duringChippy?: string } {
+  if (!isFrame(entry)) return {};
+  const owner = classifyFrame(entry, report.ownWork);
+  if (!owner.span) return {};
+  return owner.own ? { chippy: owner.span } : { duringChippy: owner.span };
+}
+
 export function linkPerfEntries(report: ReportLike, entries: PerfEntry[] = report.perfEntries ?? []): LinkedPerfEntry[] {
   const commits = commitStarts(report);
   return entries.map((entry) => {
@@ -86,6 +109,7 @@ export function linkPerfEntries(report: ReportLike, entries: PerfEntry[] = repor
         duringCount: during.length,
         before: before ? { commitId: before.id, gapMs: round(from - before.start) } : null,
       },
+      ...ownershipOf(report, entry),
     };
   });
 }
@@ -110,10 +134,14 @@ function cumulativeLayoutShift(shifts: PerfEntry[]): number {
 
 export function perfSummary(report: ReportLike, entries: PerfEntry[] = report.perfEntries ?? []): PerfSummary {
   const of = (type: PerfEntryType) => entries.filter((e) => e.entryType === type);
-  const own = (e: PerfEntry) => isOwnFrame(e, report.ownWork);
+  const owners = new Map(entries.filter(isFrame).map((e) => [e, classifyFrame(e, report.ownWork)]));
+  const own = (e: PerfEntry) => owners.get(e)?.own === true;
   const blockingOf = (e: PerfEntry) => (e.entryType === 'longtask' ? Math.max(0, e.duration - 50) : e.blockingDuration ?? 0);
   const allLong = [...of('long-animation-frame'), ...(of('long-animation-frame').length ? [] : of('longtask'))];
   const chippyLong = allLong.filter(own);
+  const overlapping = allLong.filter((e) => { const o = owners.get(e); return !!o && !o.own && o.span !== null; }).length;
+  const windowStart = Number(report.meta?.perf?.windowStart);
+  const spans = (report.ownWork ?? []).filter((span) => !Number.isFinite(windowStart) || span.end >= windowStart).length;
   const frames = of('long-animation-frame').filter((e) => !own(e));
   const tasks = of('longtask').filter((e) => !own(e));
   const events = of('event');
@@ -139,7 +167,7 @@ export function perfSummary(report: ReportLike, entries: PerfEntry[] = report.pe
     layoutShifts: of('layout-shift').length,
     longFrames: frames.length || tasks.length,
     totalBlockingMs: round(blocking),
-    chippyFrames: { count: chippyLong.length, blockingMs: round(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)) },
+    chippyFrames: { count: chippyLong.length, blockingMs: round(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)), overlapping, spans },
     worstFrame: worstLinked
       ? {
         id: worstLinked.id,

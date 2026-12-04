@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { serializeReport } from './report-serializer';
+import type { OwnWorkSpan } from './own-work';
 import type {
   CommitInteractionActionDTO,
   CommitTimingDTO,
@@ -317,6 +318,17 @@ describe('serializeReport — DTO field parity', () => {
     expect(dto.networkRequests).toEqual([request]);
     expect(dto.networkRequests![0]).not.toBe(request);
     expect(dto.meta.network).toEqual(network);
+  });
+
+  it('round-trips ownWork spans so reads can tell Chippy frames apart', () => {
+    const ownWork: OwnWorkSpan[] = [
+      { start: 10, end: 40, label: 'eval-avalanche' },
+      { start: 12, end: 30, label: 'eval-avalanche', busy: true },
+    ];
+    const dto = serializeReport({ meta: makeMeta(), sources: [], commitStats: {}, ownWork });
+    expect(dto.ownWork).toEqual(ownWork);
+    expect(dto.ownWork![0]).not.toBe(ownWork[0]);
+    expect(serializeReport({ meta: makeMeta(), sources: [], commitStats: {} }).ownWork).toBeUndefined();
   });
 
   it('round-trips every field on SuspenseBoundaryEventDTO', () => {

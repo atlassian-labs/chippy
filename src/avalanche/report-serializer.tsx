@@ -40,8 +40,10 @@ import type { InputEventDetails } from './input-details';
 import type { NetworkCaptureStatus, NetworkRequest } from './network-capture';
 import type { PerfCaptureStatus, PerfEntry } from './perf-capture';
 import type { ConsoleCaptureStatus, ConsoleEntry } from './console-capture';
+import type { OwnWorkSpan } from './own-work';
 import type { ScreenChange } from './screen-changes';
 import type { DomCommitDiff } from './dom-diff';
+import type { HostUnmountSummary } from './reporter';
 import type { SuspenseLocation } from './suspense-location';
 import type { ComponentRename } from './rendered-names';
 import { toWireValue } from './wire-value';
@@ -220,6 +222,8 @@ export interface UnmountSampleDTO {
   depth: number | null;
   count: number;
   source?: { fileName?: string; lineNumber?: number; columnNumber?: number } | null;
+  /** Host elements the unmounted subtree removed. */
+  host?: HostUnmountSummary;
 }
 
 export type PropChangeKindDTO = 'same' | 'ref-changed' | 'scalar-changed' | 'added' | 'removed';
@@ -323,6 +327,8 @@ export interface ReportDTO {
   sources: SourceDTO[];
   commitStats: Record<number, CommitStatsDTO>;
   suspenseByCommit: Record<number, SuspenseBoundaryEventDTO[]>;
+  /** Components each commit unmounted, sampled per commit. Absent when no commit unmounted any. */
+  unmountsByCommit?: Record<number, UnmountSampleDTO[]>;
   sourcesByCommit?: Record<number, SourceByCommitDTO[]>;
   interactionsByCommit?: Record<number, CommitInteractionActionDTO[]>;
   renderedByCommit?: Record<number, RenderedComponentEvidenceDTO[]>;
@@ -334,6 +340,8 @@ export interface ReportDTO {
   perfEntries?: PerfEntry[];
   /** Console messages, uncaught errors, and unhandled rejections. Absent before report v10. */
   consoleEntries?: ConsoleEntry[];
+  /** Spans of Chippy's own work in the page, so its long frames can be told apart. Absent when none were recorded. */
+  ownWork?: OwnWorkSpan[];
   /** Screen area each commit changed. Absent when screen capture is off. */
   screenByCommit?: Record<number, ScreenChange>;
   /** DOM changes each commit made. Absent when DOM diff capture is off. */
@@ -381,6 +389,7 @@ export function serializeReport(report: {
     }>
   >;
   suspenseByCommit?: Record<number, Array<{ depth: number; boundary?: number; entered: boolean; left: boolean; location?: SuspenseLocation; fiber?: unknown }>>;
+  unmountsByCommit?: Record<number, UnmountSampleDTO[]>;
   interactionsByCommit?: Record<number, CommitInteractionActionDTO[]>;
   renderedByCommit?: Record<number, RenderedComponentEvidenceDTO[]>;
   metricsByCommit?: Record<number, CommitMetricsDeltaDTO>;
@@ -388,6 +397,7 @@ export function serializeReport(report: {
   networkRequests?: NetworkRequestDTO[];
   perfEntries?: PerfEntry[];
   consoleEntries?: ConsoleEntry[];
+  ownWork?: OwnWorkSpan[];
   screenByCommit?: Record<number, ScreenChange>;
   domByCommit?: Record<number, DomCommitDiff>;
   hooks?: Record<string, AvalancheHookResult>;
@@ -436,11 +446,17 @@ export function serializeReport(report: {
     }
   }
 
+  const unmountsByCommit: Record<number, UnmountSampleDTO[]> = {};
+  for (const [k, samples] of Object.entries(report.unmountsByCommit ?? {})) {
+    if (samples?.length) unmountsByCommit[Number(k)] = samples.map((sample) => ({ ...sample }));
+  }
+
   return {
     meta: report.meta,
     sources,
     commitStats: report.commitStats,
     suspenseByCommit,
+    ...(Object.keys(unmountsByCommit).length > 0 && { unmountsByCommit }),
     ...(sourcesByCommit && { sourcesByCommit }),
     ...(report.interactionsByCommit && { interactionsByCommit: report.interactionsByCommit }),
     ...(report.renderedByCommit && { renderedByCommit: report.renderedByCommit }),
@@ -449,6 +465,7 @@ export function serializeReport(report: {
     ...(report.networkRequests && { networkRequests: report.networkRequests.map((request) => ({ ...request })) }),
     ...(report.perfEntries && { perfEntries: report.perfEntries.map((entry) => ({ ...entry })) }),
     ...(report.consoleEntries && { consoleEntries: report.consoleEntries.map((entry) => ({ ...entry })) }),
+    ...(report.ownWork && { ownWork: report.ownWork.map((span) => ({ ...span })) }),
     ...(report.screenByCommit && { screenByCommit: report.screenByCommit }),
     ...(report.domByCommit && { domByCommit: report.domByCommit }),
     ...(report.hooks && { hooks: report.hooks }),

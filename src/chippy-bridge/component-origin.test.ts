@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createContext, forwardRef, memo } from 'react';
 import {
   combineOccurrences,
@@ -10,6 +10,8 @@ import {
   type ScriptRef,
 } from './component-origin';
 import { createModuleMapCache } from './module-maps';
+import { resetSlice } from './page-yield';
+import { clearOwnWork, ownWorkSince } from '../avalanche/own-work';
 import { buildMinifiedBundle, DUPLICATE_TEXT_SOURCE, type MinifiedBundle } from '../test/minified-component-fixture';
 
 const BUNDLE_URL = 'https://app.example.test/assets/index-3f9a.js';
@@ -98,6 +100,45 @@ describe('production component origin recovery', () => {
     const origin = await resolver.resolve(bundle.exports.ProjectList);
     expect(origin).toMatchObject({ status: 'no-source-map', script: 'inline:0' });
     expect(fetched).toEqual([]);
+  });
+
+  describe('on the page main thread', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      resetSlice();
+      clearOwnWork();
+    });
+
+    const fillers = Array.from({ length: 6 }, (_, index) => ({
+      key: `inline:${index}`, url: 'https://app.example.test/', text: `var filler${index} = ${JSON.stringify('x'.repeat(20000))};`,
+    }));
+
+    it('marks every script scan as Chippy\'s work, including scripts without the function', async () => {
+      clearOwnWork();
+      resolver = freshResolver(fillers);
+      expect((await resolver.resolve(bundle.exports.ProjectList)).status).toBe('not-found');
+      const spans = ownWorkSince();
+      expect(spans.length).toBeGreaterThan(0);
+      expect(spans.every((span) => span.label === 'name-recovery' && span.busy)).toBe(true);
+    });
+
+    it('lets queued page tasks run between scripts once a slice has run out', async () => {
+      let now = 0;
+      // Each clock read moves time on, so every script ends a slice.
+      vi.spyOn(performance, 'now').mockImplementation(() => (now += 10));
+      resolver = freshResolver([...fillers, { key: BUNDLE_URL, url: BUNDLE_URL, text: null }]);
+      const order: string[] = [];
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        order.push('page');
+      };
+      channel.port2.postMessage(null);
+      const origin = await resolver.resolve(bundle.exports.ProjectList);
+      order.push('resolved');
+      expect(origin.name).toBe('ProjectList');
+      expect(order).toEqual(['page', 'resolved']);
+    });
   });
 
   it('rejects host strings, native functions, and unknown objects', async () => {

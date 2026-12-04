@@ -52,6 +52,25 @@ describe('relateRequests', () => {
   it('keys endpoints by path and GraphQL operation', () => {
     expect(endpointKey('https://a.test/graphql?operation=X&v=1')).toBe('https://a.test/graphql?op=X');
     expect(endpointKey('https://a.test/search?q=1')).toBe('https://a.test/search');
+    expect(endpointKey('https://a.test/gateway/graphql?q=ProjectList&v=2')).toBe('https://a.test/gateway/graphql?op=ProjectList');
+    expect(endpointKey('https://a.test/graphql?q=project+list')).toBe('https://a.test/graphql');
+  });
+
+  it('does not count cache hits as repeats', () => {
+    const cached = (r: NetworkRequest): NetworkRequest => ({ ...r, cached: true });
+    const relations = relateRequests(linkNetworkRequests({ commitTimings, networkRequests: [
+      request(1, 'https://app.test/api/items', 600, 650),
+      cached(request(2, 'https://app.test/api/items', 700, 701)),
+      request(3, 'https://app.test/api/items', 800, 850),
+    ] }));
+    expect(relations.get(2)!.repeatOf).toBeNull();
+    expect(relations.get(3)!.repeatOf).toEqual({ id: 1, gapMs: 200 });
+    const view = networkView({ commitTimings, networkRequests: [
+      request(1, 'https://app.test/api/items', 600, 650),
+      cached(request(2, 'https://app.test/api/items', 700, 701)),
+      cached(request(3, 'https://app.test/api/items', 702, 703)),
+    ] }, {}) as any;
+    expect(view.payload.summary).toMatchObject({ repeats: 0, mostRepeated: [] });
   });
 });
 

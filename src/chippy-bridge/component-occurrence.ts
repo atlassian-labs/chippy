@@ -54,10 +54,12 @@ export type OccurrenceOrigin = {
 };
 
 const IDENTIFIER = '[A-Za-z_$][\\w$]*';
-const OWN_FUNCTION_NAME = new RegExp(`^(?:async\\s*)?function\\s*\\*?\\s*(${IDENTIFIER})\\s*\\(`);
+// `function` needs a space or `*` before the name, so `functionalCard` is not `alCard`.
+const FUNCTION_KEYWORD = 'function(?:\\s*\\*\\s*|\\s+)';
+const OWN_FUNCTION_NAME = new RegExp(`^(?:async\\s*)?${FUNCTION_KEYWORD}(${IDENTIFIER})\\s*\\(`);
 const OWN_CLASS_NAME = new RegExp(`^class\\s+(${IDENTIFIER})(?=[\\s{])`);
 const AUTHORED_OWN_NAME = new RegExp(
-  `^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:function\\s*\\*?\\s*|class\\s+)(${IDENTIFIER})`,
+  `^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:${FUNCTION_KEYWORD}|class\\s+)(${IDENTIFIER})`,
 );
 // `name = ` or `name: ` followed by any wrapping calls, e.g. `x=(0,r.memo)(`.
 const CALLEE = `(?:\\(\\s*0\\s*,\\s*${IDENTIFIER}(?:\\.${IDENTIFIER})*\\s*\\)|${IDENTIFIER}(?:\\.${IDENTIFIER})*)`;
@@ -66,6 +68,17 @@ const AUTHORED_BINDING = new RegExp(
   `(?:^|[^\\w$.])(${IDENTIFIER})\\s*(?::[^=;{}()]*)?=\\s*(?:${CALLEE}\\s*(?:<[^()]*>)?\\s*\\(\\s*)*$`,
 );
 const LEADING_IDENTIFIER = new RegExp(`^${IDENTIFIER}`);
+// Words that match IDENTIFIER but never name a binding. A mapping that lands
+// on `export function X`, on `return`, or on the `null` of `c?null:x=...`
+// would otherwise read the keyword as the component's name.
+const NOT_A_NAME = new Set([
+  'arguments', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default',
+  'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if',
+  'implements', 'import', 'in', 'instanceof', 'interface', 'let', 'new', 'null', 'package', 'private',
+  'protected', 'public', 'return', 'static', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof',
+  'undefined', 'var', 'void', 'while', 'with', 'yield',
+]);
+const asName = (word: string | null | undefined): string | null => (word && !NOT_A_NAME.has(word) ? word : null);
 const GENERATED_LOOKBACK = 160;
 const AUTHORED_LOOKBACK = 240;
 
@@ -109,9 +122,9 @@ function authoredNames(mapping: GeneratedMapping): { own: string | null; binding
   if (content === null) return { own: null, binding: null };
   const offset = offsetOf(content, mapping.line, mapping.column - 1);
   if (offset === null) return { own: null, binding: null };
-  const own = AUTHORED_OWN_NAME.exec(content.slice(offset, offset + 300))?.[1] ?? null;
+  const own = asName(AUTHORED_OWN_NAME.exec(content.slice(offset, offset + 300))?.[1]);
   const before = content.slice(Math.max(0, offset - AUTHORED_LOOKBACK), offset);
-  const binding = AUTHORED_BINDING.exec(before)?.[1] ?? null;
+  const binding = asName(AUTHORED_BINDING.exec(before)?.[1]);
   return { own, binding };
 }
 
@@ -119,11 +132,13 @@ function mappedNameAt(maps: ModuleMaps['maps'], lineStarts: readonly number[], o
   const { line, column } = positionOf(lineStarts, offset);
   const mapping = mappingAt(maps, line, column + 1);
   if (!mapping || !mapping.exact) return null;
-  if (mapping.name) return mapping.name;
+  if (mapping.name) return asName(mapping.name);
   if (mapping.sourceContent === null) return null;
   const authoredOffset = offsetOf(mapping.sourceContent, mapping.line, mapping.column - 1);
   if (authoredOffset === null) return null;
-  return LEADING_IDENTIFIER.exec(mapping.sourceContent.slice(authoredOffset, authoredOffset + 200))?.[0] ?? null;
+  const authored = mapping.sourceContent.slice(authoredOffset, authoredOffset + 200);
+  // A coarse mapping can land on `export function X` instead of on `X`.
+  return asName(AUTHORED_OWN_NAME.exec(authored)?.[1]) ?? asName(LEADING_IDENTIFIER.exec(authored)?.[0]);
 }
 
 /** Map one occurrence of `text` to its authored definition and name. */

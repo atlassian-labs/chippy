@@ -322,6 +322,97 @@ function isChippyAssetUrl(url) {
     return false;
   }
 }
+const STIMULUS_COMMANDS = /* @__PURE__ */ new Set([
+  "page-click",
+  "fiber-invoke",
+  "fiber-schedule-update",
+  "eval-script",
+  "reload",
+  "storybook-force-remount"
+]);
+const MAX_SPANS = 200;
+const MERGE_GAP_MS = 1;
+const STORE = Symbol.for("chippy.ownWork");
+function store() {
+  const holder = globalThis;
+  if (!Array.isArray(holder[STORE])) holder[STORE] = [];
+  return holder[STORE];
+}
+const round$b = (value) => Math.round(value * 10) / 10;
+function noteOwnWork(start, end, label = "", flags) {
+  const from = Number(start);
+  const to = Number(end);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return;
+  const spans = store();
+  const span = { start: round$b(from), end: round$b(to), label: String(label).slice(0, 60), ...(flags == null ? void 0 : flags.busy) === true && { busy: true } };
+  const last = spans[spans.length - 1];
+  if (span.busy && (last == null ? void 0 : last.busy) && last.label === span.label && span.start >= last.start && span.start - last.end <= MERGE_GAP_MS) {
+    last.end = Math.max(last.end, span.end);
+    return;
+  }
+  spans.push(span);
+  if (spans.length > MAX_SPANS) spans.splice(0, spans.length - MAX_SPANS);
+}
+function ownWorkSince(since = -Infinity) {
+  return store().filter((span) => span.end >= since);
+}
+function busyOwnWork(label, work) {
+  const start = performance.now();
+  try {
+    return work();
+  } finally {
+    noteOwnWork(start, performance.now(), label, { busy: true });
+  }
+}
+const isStimulusSpan = (span) => STIMULUS_COMMANDS.has(span.label);
+const overlaps = (span, from, to) => span.start < to && span.end > from;
+function coveredMs(spans, from, to) {
+  const parts = spans.filter((span) => overlaps(span, from, to)).map((span) => [Math.max(from, span.start), Math.min(to, span.end)]).sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let reach = from;
+  for (const [start, end] of parts) {
+    const begin = Math.max(start, reach);
+    if (end > begin) total += end - begin;
+    reach = Math.max(reach, end);
+  }
+  return total;
+}
+function widest(spans, from, to) {
+  let best = spans[0];
+  let bestMs = -1;
+  for (const span of spans) {
+    const ms2 = Math.min(to, span.end) - Math.max(from, span.start);
+    if (ms2 > bestMs || ms2 === bestMs && span.start < best.start) {
+      best = span;
+      bestMs = ms2;
+    }
+  }
+  return best;
+}
+function classifyFrame(frame2, own) {
+  var _a2, _b2;
+  const from = frame2.startTime;
+  const to = frame2.startTime + frame2.duration;
+  const near = (own ?? []).filter((span) => overlaps(span, from, to));
+  const reads = near.filter((span) => !isStimulusSpan(span));
+  const busy = reads.filter((span) => span.busy);
+  const during = ((_a2 = near.find(isStimulusSpan) ?? near.find((span) => !span.busy) ?? near[0]) == null ? void 0 : _a2.label) ?? null;
+  if (busy.length && coveredMs(busy, from, to) * 2 >= frame2.duration) return { own: true, span: widest(busy, from, to).label };
+  const scripts = frame2.scripts ?? [];
+  let pageScriptMs = 0;
+  for (const script of scripts) {
+    if (script.chippy) continue;
+    const duration = script.duration || 0;
+    const start = typeof script.startTime === "number" ? script.startTime : from;
+    const end = typeof script.startTime === "number" ? script.startTime + duration : to;
+    pageScriptMs += Math.max(0, duration - (busy.length ? coveredMs(busy, start, end) : 0));
+  }
+  if (pageScriptMs * 2 >= frame2.duration) return { own: false, span: during };
+  if (near.some(isStimulusSpan)) return { own: false, span: during };
+  if (scripts.some((script) => script.chippy)) return { own: true, span: ((_b2 = reads[0]) == null ? void 0 : _b2.label) ?? "chippy-script" };
+  if (reads.length) return { own: true, span: reads[0].label };
+  return { own: false, span: during };
+}
 function parseUrl(url, base) {
   try {
     return new URL(url, base);
@@ -352,13 +443,13 @@ function createModuleMapCache(fetchModule) {
     const inline = inlineSourceMapOf(annotation);
     if (inline !== null) {
       stats.maps += 1;
-      return { code, maps: parseSourceMap(inline), sourceBaseUrl: url };
+      return { code, maps: busyOwnWork("name-recovery", () => parseSourceMap(inline)), sourceBaseUrl: url };
     }
     const mapUrl = ((_a2 = parseUrl(annotation, url)) == null ? void 0 : _a2.href) ?? null;
     const text = mapUrl === null ? null : await fetchModule(mapUrl);
     if (text === null || mapUrl === null) return { code, maps: [], sourceBaseUrl: url };
     stats.maps += 1;
-    return { code, maps: parseSourceMap(text), sourceBaseUrl: mapUrl };
+    return { code, maps: busyOwnWork("name-recovery", () => parseSourceMap(text)), sourceBaseUrl: mapUrl };
   }
   function codeOf(url) {
     const cached = codeByUrl.get(url);
@@ -405,11 +496,109 @@ async function fetchModuleFromPage(url) {
     if (timeout !== null) clearTimeout(timeout);
   }
 }
+const SLICE_MS = 16;
+let sliceStart = Number.NEGATIVE_INFINITY;
+function yieldToPage() {
+  if (typeof MessageChannel === "function") {
+    return new Promise((resolve2) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        resolve2();
+      };
+      channel.port2.postMessage(null);
+    });
+  }
+  return new Promise((resolve2) => setTimeout(resolve2, 0));
+}
+async function yieldIfDue(sliceMs = SLICE_MS) {
+  if (performance.now() - sliceStart < sliceMs) return;
+  if (sliceStart !== Number.NEGATIVE_INFINITY) await yieldToPage();
+  sliceStart = performance.now();
+}
+const ANCHORS = ["function", "class", "=>"];
+const KEY_LENGTH = 32;
+const BUILD_CHUNK = 2048;
+function hashAt(code, start) {
+  let hash = 2166136261;
+  const end = Math.min(code.length, start + KEY_LENGTH);
+  for (let at2 = start; at2 < end; at2 += 1) hash = Math.imul(hash ^ code.charCodeAt(at2), 16777619);
+  return hash;
+}
+function anchorOf$1(text) {
+  let best = null;
+  for (const anchor of ANCHORS) {
+    const at2 = text.indexOf(anchor);
+    if (at2 !== -1 && (best === null || at2 < best.at)) best = { anchor, at: at2 };
+  }
+  return best && text.length - best.at >= KEY_LENGTH ? best : null;
+}
+function scanOffsets(code, text, limit) {
+  const offsets = [];
+  for (let at2 = code.indexOf(text); at2 !== -1 && offsets.length < limit; at2 = code.indexOf(text, at2 + text.length)) {
+    offsets.push(at2);
+  }
+  return offsets;
+}
+async function buildPositions(code, anchor, run) {
+  const positions = /* @__PURE__ */ new Map();
+  let at2 = 0;
+  while (at2 !== -1) {
+    await yieldIfDue();
+    at2 = run(() => {
+      let next = code.indexOf(anchor, at2);
+      for (let read2 = 0; next !== -1 && read2 < BUILD_CHUNK; read2 += 1) {
+        const key = hashAt(code, next);
+        const seen = positions.get(key);
+        if (seen === void 0) positions.set(key, next);
+        else if (typeof seen === "number") positions.set(key, [seen, next]);
+        else seen.push(next);
+        next = code.indexOf(anchor, next + anchor.length);
+      }
+      return next;
+    });
+  }
+  return positions;
+}
+function createScriptIndex(code, run = (work) => work()) {
+  const built = /* @__PURE__ */ new Map();
+  function positionsFor(anchor) {
+    let positions = built.get(anchor);
+    if (!positions) {
+      positions = buildPositions(code, anchor, run);
+      built.set(anchor, positions);
+    }
+    return positions;
+  }
+  return {
+    async offsetsOf(text, limit) {
+      const found = anchorOf$1(text);
+      if (!found) return run(() => scanOffsets(code, text, limit));
+      const positions = await positionsFor(found.anchor);
+      return run(() => {
+        const seen = positions.get(hashAt(text, found.at));
+        const offsets = [];
+        if (seen === void 0) return offsets;
+        const candidates = typeof seen === "number" ? [seen] : seen;
+        let end = 0;
+        for (const position of candidates) {
+          if (offsets.length >= limit) break;
+          const start = position - found.at;
+          if (start < end || !code.startsWith(text, start)) continue;
+          offsets.push(start);
+          end = start + text.length;
+        }
+        return offsets;
+      });
+    }
+  };
+}
 const IDENTIFIER$1 = "[A-Za-z_$][\\w$]*";
-const OWN_FUNCTION_NAME = new RegExp(`^(?:async\\s*)?function\\s*\\*?\\s*(${IDENTIFIER$1})\\s*\\(`);
+const FUNCTION_KEYWORD = "function(?:\\s*\\*\\s*|\\s+)";
+const OWN_FUNCTION_NAME = new RegExp(`^(?:async\\s*)?${FUNCTION_KEYWORD}(${IDENTIFIER$1})\\s*\\(`);
 const OWN_CLASS_NAME = new RegExp(`^class\\s+(${IDENTIFIER$1})(?=[\\s{])`);
 const AUTHORED_OWN_NAME = new RegExp(
-  `^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:function\\s*\\*?\\s*|class\\s+)(${IDENTIFIER$1})`
+  `^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:${FUNCTION_KEYWORD}|class\\s+)(${IDENTIFIER$1})`
 );
 const CALLEE = `(?:\\(\\s*0\\s*,\\s*${IDENTIFIER$1}(?:\\.${IDENTIFIER$1})*\\s*\\)|${IDENTIFIER$1}(?:\\.${IDENTIFIER$1})*)`;
 const GENERATED_BINDING = new RegExp(`(${IDENTIFIER$1})\\s*[=:]\\s*(?:${CALLEE}\\s*\\(\\s*)*$`);
@@ -417,6 +606,57 @@ const AUTHORED_BINDING = new RegExp(
   `(?:^|[^\\w$.])(${IDENTIFIER$1})\\s*(?::[^=;{}()]*)?=\\s*(?:${CALLEE}\\s*(?:<[^()]*>)?\\s*\\(\\s*)*$`
 );
 const LEADING_IDENTIFIER = new RegExp(`^${IDENTIFIER$1}`);
+const NOT_A_NAME = /* @__PURE__ */ new Set([
+  "arguments",
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "implements",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "let",
+  "new",
+  "null",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "return",
+  "static",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "undefined",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield"
+]);
+const asName = (word) => word && !NOT_A_NAME.has(word) ? word : null;
 const GENERATED_LOOKBACK = 160;
 const AUTHORED_LOOKBACK = 240;
 function lineStartsOf(text) {
@@ -452,21 +692,22 @@ function authoredNames(mapping) {
   if (content === null) return { own: null, binding: null };
   const offset = offsetOf(content, mapping.line, mapping.column - 1);
   if (offset === null) return { own: null, binding: null };
-  const own = ((_a2 = AUTHORED_OWN_NAME.exec(content.slice(offset, offset + 300))) == null ? void 0 : _a2[1]) ?? null;
+  const own = asName((_a2 = AUTHORED_OWN_NAME.exec(content.slice(offset, offset + 300))) == null ? void 0 : _a2[1]);
   const before = content.slice(Math.max(0, offset - AUTHORED_LOOKBACK), offset);
-  const binding = ((_b2 = AUTHORED_BINDING.exec(before)) == null ? void 0 : _b2[1]) ?? null;
+  const binding = asName((_b2 = AUTHORED_BINDING.exec(before)) == null ? void 0 : _b2[1]);
   return { own, binding };
 }
 function mappedNameAt(maps, lineStarts, offset) {
-  var _a2;
+  var _a2, _b2;
   const { line, column } = positionOf(lineStarts, offset);
   const mapping = mappingAt(maps, line, column + 1);
   if (!mapping || !mapping.exact) return null;
-  if (mapping.name) return mapping.name;
+  if (mapping.name) return asName(mapping.name);
   if (mapping.sourceContent === null) return null;
   const authoredOffset = offsetOf(mapping.sourceContent, mapping.line, mapping.column - 1);
   if (authoredOffset === null) return null;
-  return ((_a2 = LEADING_IDENTIFIER.exec(mapping.sourceContent.slice(authoredOffset, authoredOffset + 200))) == null ? void 0 : _a2[0]) ?? null;
+  const authored = mapping.sourceContent.slice(authoredOffset, authoredOffset + 200);
+  return asName((_a2 = AUTHORED_OWN_NAME.exec(authored)) == null ? void 0 : _a2[1]) ?? asName((_b2 = LEADING_IDENTIFIER.exec(authored)) == null ? void 0 : _b2[0]);
 }
 function nameOccurrence(text, occurrence, lineStarts) {
   const { script, module, offset } = occurrence;
@@ -592,6 +833,7 @@ function createComponentOriginResolver(deps) {
   const settled = /* @__PURE__ */ new WeakMap();
   const pending = /* @__PURE__ */ new WeakMap();
   const lineStarts = /* @__PURE__ */ new Map();
+  const indexes = /* @__PURE__ */ new Map();
   const located = /* @__PURE__ */ new WeakMap();
   const referenced = /* @__PURE__ */ new WeakMap();
   const stats = { functions: 0, scripts: 0, resolved: 0 };
@@ -611,20 +853,27 @@ function createComponentOriginResolver(deps) {
     }
     return starts;
   }
+  function indexOf(key, code) {
+    let entry = indexes.get(key);
+    if (!entry || entry.code !== code) {
+      entry = { code, index: createScriptIndex(code, (work) => busyOwnWork("name-recovery", work)) };
+      indexes.set(key, entry);
+    }
+    return entry.index;
+  }
   async function locateAll(text) {
     const found = [];
     let count = 0;
     for (const script of deps.listScripts()) {
+      await yieldIfDue();
       const code = await codeOf(script);
       if (!code) continue;
-      let offset = code.indexOf(text);
-      if (offset === -1) continue;
+      const offsets = await indexOf(script.key, code).offsetsOf(text, MAX_OCCURRENCES - count);
+      if (offsets.length === 0) continue;
       const module = await mapsFor(script);
       if (!module) continue;
-      for (; offset !== -1 && count < MAX_OCCURRENCES; offset = code.indexOf(text, offset + text.length)) {
-        count += 1;
-        found.push({ script, module, offset });
-      }
+      for (const offset of offsets) found.push({ script, module, offset });
+      count += offsets.length;
       if (count >= MAX_OCCURRENCES) break;
     }
     return { found, count };
@@ -646,8 +895,10 @@ function createComponentOriginResolver(deps) {
     const { found, count } = await locateAll(text);
     if (found.length === 0) return base;
     located.set(fn, { text, found });
-    const named = found.map((occurrence) => nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
-    return combineOccurrences(named, base, count);
+    return busyOwnWork("name-recovery", () => {
+      const named = found.map((occurrence) => nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
+      return combineOccurrences(named, base, count);
+    });
   }
   function unsupported(generatedName, status) {
     return {
@@ -687,12 +938,14 @@ function createComponentOriginResolver(deps) {
       answer = resolve2(fn).then((origin) => {
         const where = located.get(fn);
         if (origin.status !== "resolved" || !origin.name || !where) return null;
-        const names = /* @__PURE__ */ new Set();
-        for (const occurrence of where.found) {
-          const starts = startsOf(occurrence.script.key, occurrence.module.code);
-          for (const name of referencedNames(where.text, occurrence, starts)) names.add(name);
-        }
-        return names;
+        return busyOwnWork("name-recovery", () => {
+          const names = /* @__PURE__ */ new Set();
+          for (const occurrence of where.found) {
+            const starts = startsOf(occurrence.script.key, occurrence.module.code);
+            for (const name of referencedNames(where.text, occurrence, starts)) names.add(name);
+          }
+          return names;
+        });
       }).catch(() => null);
       referenced.set(fn, answer);
     }
@@ -710,9 +963,21 @@ const SCRIPT_PATH = /\.(?:m?js|cjs|jsx|tsx?)$/i;
 function isChippyAsset(url) {
   return url.pathname.startsWith("/__chippy/") || url.protocol === "chrome-extension:" || url.protocol === "moz-extension:";
 }
+let listed = null;
 function listPageScripts() {
-  var _a2, _b2, _c2, _d2;
+  var _a2, _b2, _c2, _d2, _e2;
   const scope = globalThis;
+  let resources = [];
+  try {
+    resources = ((_b2 = (_a2 = scope.performance) == null ? void 0 : _a2.getEntriesByType) == null ? void 0 : _b2.call(_a2, "resource")) ?? [];
+  } catch {
+  }
+  const key = `${(_c2 = scope.location) == null ? void 0 : _c2.href}|${((_e2 = (_d2 = scope.document) == null ? void 0 : _d2.scripts) == null ? void 0 : _e2.length) ?? 0}|${resources.length}`;
+  if ((listed == null ? void 0 : listed.key) !== key) listed = { key, scripts: readPageScripts(scope, resources) };
+  return listed.scripts;
+}
+function readPageScripts(scope, resources) {
+  var _a2, _b2;
   const base = (_a2 = scope.location) == null ? void 0 : _a2.href;
   if (!base) return [];
   const out = [];
@@ -738,12 +1003,7 @@ function listPageScripts() {
       out.push({ key: `inline:${index}`, url: base, text: script.text });
     }
   });
-  try {
-    for (const entry of ((_d2 = (_c2 = scope.performance) == null ? void 0 : _c2.getEntriesByType) == null ? void 0 : _d2.call(_c2, "resource")) ?? []) {
-      add(entry.name, entry.initiatorType ?? "");
-    }
-  } catch {
-  }
+  for (const entry of resources) add(entry.name, entry.initiatorType ?? "");
   return out;
 }
 let pageResolver$1 = null;
@@ -858,6 +1118,7 @@ async function warmComponentTypes(candidates, budgetMs = 3e3, resolver = pageCom
       stats.skipped += 1;
       continue;
     }
+    await yieldIfDue();
     const origin = await resolver.resolve(type);
     stats.statuses[origin.status] = (stats.statuses[origin.status] ?? 0) + 1;
     if (origin.status === "resolved") stats.resolved += 1;
@@ -1464,27 +1725,6 @@ function didFiberSelfUpdate(fiber) {
 function isDevelopment() {
   return false;
 }
-const MAX_SPANS = 200;
-const spans = [];
-function noteOwnWork(start, end, label = "") {
-  const from = Number(start);
-  const to = Number(end);
-  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return;
-  spans.push({ start: Math.round(from * 10) / 10, end: Math.round(to * 10) / 10, label: String(label).slice(0, 60) });
-  if (spans.length > MAX_SPANS) spans.splice(0, spans.length - MAX_SPANS);
-}
-function ownWorkSince(since = -Infinity) {
-  return spans.filter((span) => span.end >= since);
-}
-function isOwnFrame(frame2, own) {
-  const scripts = frame2.scripts ?? [];
-  const pageScriptMs = scripts.reduce((sum, script) => sum + (script.chippy ? 0 : script.duration || 0), 0);
-  if (pageScriptMs * 2 >= frame2.duration) return false;
-  if (scripts.some((script) => script.chippy)) return true;
-  const from = frame2.startTime;
-  const to = frame2.startTime + frame2.duration;
-  return !!(own == null ? void 0 : own.some((span) => span.start < to && span.end > from));
-}
 const CS_RESTARTS = 2;
 const CS_UNMOUNTED_COMPONENTS = 8;
 const CS_UNMOUNTED_SUBTREES = 9;
@@ -1644,11 +1884,16 @@ function serializeReport(report) {
       }));
     }
   }
+  const unmountsByCommit = {};
+  for (const [k, samples] of Object.entries(report.unmountsByCommit ?? {})) {
+    if (samples == null ? void 0 : samples.length) unmountsByCommit[Number(k)] = samples.map((sample) => ({ ...sample }));
+  }
   return {
     meta: report.meta,
     sources,
     commitStats: report.commitStats,
     suspenseByCommit,
+    ...Object.keys(unmountsByCommit).length > 0 && { unmountsByCommit },
     ...sourcesByCommit && { sourcesByCommit },
     ...report.interactionsByCommit && { interactionsByCommit: report.interactionsByCommit },
     ...report.renderedByCommit && { renderedByCommit: report.renderedByCommit },
@@ -1657,6 +1902,7 @@ function serializeReport(report) {
     ...report.networkRequests && { networkRequests: report.networkRequests.map((request) => ({ ...request })) },
     ...report.perfEntries && { perfEntries: report.perfEntries.map((entry) => ({ ...entry })) },
     ...report.consoleEntries && { consoleEntries: report.consoleEntries.map((entry) => ({ ...entry })) },
+    ...report.ownWork && { ownWork: report.ownWork.map((span) => ({ ...span })) },
     ...report.screenByCommit && { screenByCommit: report.screenByCommit },
     ...report.domByCommit && { domByCommit: report.domByCommit },
     ...report.hooks && { hooks: report.hooks }
@@ -2913,6 +3159,7 @@ function scriptsOf(raw) {
   return scripts.sort((a, b) => ((b == null ? void 0 : b.duration) ?? 0) - ((a == null ? void 0 : a.duration) ?? 0)).slice(0, MAX_SCRIPTS).map((s) => {
     const sourceURL = typeof (s == null ? void 0 : s.sourceURL) === "string" && s.sourceURL ? cut$1(s.sourceURL) : null;
     return {
+      startTime: typeof (s == null ? void 0 : s.startTime) === "number" ? round$9(s.startTime) : null,
       duration: round$9(s == null ? void 0 : s.duration),
       forcedStyleAndLayoutDuration: typeof (s == null ? void 0 : s.forcedStyleAndLayoutDuration) === "number" ? round$9(s.forcedStyleAndLayoutDuration) : null,
       invoker: typeof (s == null ? void 0 : s.invoker) === "string" && s.invoker ? cut$1(s.invoker) : null,
@@ -3205,8 +3452,8 @@ function formatConsoleArgs(args) {
 function parseFrames(stack) {
   return stack.split("\n").map((line) => line.trim()).filter((line) => line && (line.startsWith("at ") || line.includes("@"))).map((line) => {
     const match = /\(?((?:blob:)?(?:[a-z][a-z0-9+.-]*:\/\/|\/)[^\s()]*?):(\d+):(\d+)\)?$/i.exec(line);
-    const location = match ? `${match[1]}:${match[2]}:${match[3]}` : null;
-    return { text: line, location, chippy: !!match && isChippyAssetUrl(match[1]) };
+    const location2 = match ? `${match[1]}:${match[2]}:${match[3]}` : null;
+    return { text: line, location: location2, chippy: !!match && isChippyAssetUrl(match[1]) };
   });
 }
 const CAPTURE_FRAMES = 3;
@@ -3264,17 +3511,17 @@ function createConsoleCapture(options = {}, target = globalThis) {
       const message = formatConsoleArgs(args);
       const own = OWN_PREFIXES.some((prefix) => message.startsWith(prefix));
       let stack = null;
-      let location = null;
+      let location2 = null;
       let chippyCaller = false;
       if (STACK_LEVELS.has(level)) {
         const site = callSite();
         chippyCaller = site.chippy;
         const pageFrames = site.frames.filter((frame2) => !frame2.chippy);
-        location = ((_a2 = pageFrames.find((frame2) => frame2.location)) == null ? void 0 : _a2.location) ?? null;
+        location2 = ((_a2 = pageFrames.find((frame2) => frame2.location)) == null ? void 0 : _a2.location) ?? null;
         const logged = args.find(isError);
         stack = logged ? stackText(parseFrames(logged.stack ?? "")) : stackText(pageFrames.length ? pageFrames : site.frames);
       }
-      add({ level, source: "console", time, message, stack, location, ...(own || chippyCaller) && { chippy: true } });
+      add({ level, source: "console", time, message, stack, location: location2, ...(own || chippyCaller) && { chippy: true } });
     } catch {
     } finally {
       busy = false;
@@ -3293,10 +3540,10 @@ function createConsoleCapture(options = {}, target = globalThis) {
     try {
       const error = event.error;
       const message = cut(isError(error) ? errorText(error) : String(event.message || "Script error."), MAX_MESSAGE);
-      const location = typeof event.filename === "string" && event.filename ? `${event.filename}:${event.lineno ?? 0}:${event.colno ?? 0}` : null;
+      const location2 = typeof event.filename === "string" && event.filename ? `${event.filename}:${event.lineno ?? 0}:${event.colno ?? 0}` : null;
       const stack = isError(error) ? stackText(parseFrames(error.stack ?? "")) : null;
-      const chippy = !!location && isChippyAssetUrl(event.filename) || isError(error) && !!((_a2 = parseFrames(error.stack ?? "")[0]) == null ? void 0 : _a2.chippy);
-      add({ level: "error", source: "uncaught", time: round$8(performance.now()), message, stack, location, ...chippy && { chippy: true } });
+      const chippy = !!location2 && isChippyAssetUrl(event.filename) || isError(error) && !!((_a2 = parseFrames(error.stack ?? "")[0]) == null ? void 0 : _a2.chippy);
+      add({ level: "error", source: "uncaught", time: round$8(performance.now()), message, stack, location: location2, ...chippy && { chippy: true } });
     } catch {
     } finally {
       busy = false;
@@ -3310,8 +3557,8 @@ function createConsoleCapture(options = {}, target = globalThis) {
       const reason = event.reason;
       const message = cut(`Uncaught (in promise) ${isError(reason) ? errorText(reason) : previewValue$1(reason)}`, MAX_MESSAGE);
       const frames = isError(reason) ? parseFrames(reason.stack ?? "") : [];
-      const location = ((_a2 = frames.find((frame2) => !frame2.chippy && frame2.location)) == null ? void 0 : _a2.location) ?? null;
-      add({ level: "error", source: "rejection", time: round$8(performance.now()), message, stack: stackText(frames), location, ...!!((_b2 = frames[0]) == null ? void 0 : _b2.chippy) && { chippy: true } });
+      const location2 = ((_a2 = frames.find((frame2) => !frame2.chippy && frame2.location)) == null ? void 0 : _a2.location) ?? null;
+      add({ level: "error", source: "rejection", time: round$8(performance.now()), message, stack: stackText(frames), location: location2, ...!!((_b2 = frames[0]) == null ? void 0 : _b2.chippy) && { chippy: true } });
     } catch {
     } finally {
       busy = false;
@@ -4051,13 +4298,13 @@ function diffCommit(root, limit = MAX_DOM_CHANGES_PER_COMMIT, nameOf = getCompon
 function createDomDiffCapture(options = {}, now = () => performance.now(), nameOf = getComponentName) {
   const enabled = options.domDiff !== false && typeof document !== "undefined";
   const byCommit = {};
-  const store = createCommitBudgetStore(byCommit, options.maxDomChanges ?? DEFAULT_MAX_DOM_CHANGES, (diff) => diff.changes.length, DEFAULT_MAX_DOM_CHANGES);
+  const store2 = createCommitBudgetStore(byCommit, options.maxDomChanges ?? DEFAULT_MAX_DOM_CHANGES, (diff) => diff.changes.length, DEFAULT_MAX_DOM_CHANGES);
   function record(commitId, root) {
     if (!enabled) return;
     const started = now();
     const { changes, truncated } = diffCommit(root, MAX_DOM_CHANGES_PER_COMMIT, nameOf);
     if (changes.length === 0) return;
-    store.add(commitId, {
+    store2.add(commitId, {
       changes,
       ...truncated && { truncated: true },
       ms: Math.round((now() - started) * 100) / 100
@@ -4067,8 +4314,8 @@ function createDomDiffCapture(options = {}, now = () => performance.now(), nameO
     enabled,
     byCommit,
     record,
-    reset: store.reset,
-    status: () => store.status()
+    reset: store2.reset,
+    status: () => store2.status()
   };
 }
 const LOCATION_PARENTS = 5;
@@ -4180,11 +4427,11 @@ function nextOwner(owner2) {
 function describeSuspenseLocation(boundary, parents = LOCATION_PARENTS, owners = LOCATION_OWNERS, nameOf = getComponentName, noteName) {
   const fiber = boundary;
   const chain = [];
-  const listed = /* @__PURE__ */ new Map();
+  const listed2 = /* @__PURE__ */ new Map();
   const remember = (f, entry) => {
-    listed.set(f, entry);
+    listed2.set(f, entry);
     const alternate = f.alternate;
-    if (alternate) listed.set(alternate, entry);
+    if (alternate) listed2.set(alternate, entry);
   };
   for (let f = fiber.return, n = 0; f && n < parents; f = f.return) {
     if (!isComponentFiber$1(f.tag)) continue;
@@ -4195,7 +4442,7 @@ function describeSuspenseLocation(boundary, parents = LOCATION_PARENTS, owners =
     n++;
   }
   for (let o = fiber._debugOwner, n = 0; o && n < owners; o = nextOwner(o)) {
-    const seen = listed.get(o);
+    const seen = listed2.get(o);
     if (seen) {
       seen.via = "both";
       n++;
@@ -4223,27 +4470,53 @@ function entryLabel(entry) {
 }
 function distinguishingLabels(locations) {
   const counts = /* @__PURE__ */ new Map();
-  for (const location of locations) {
-    if (!location) continue;
-    for (const key of new Set(location.chain.map(entryKey))) counts.set(key, (counts.get(key) || 0) + 1);
+  for (const location2 of locations) {
+    if (!location2) continue;
+    for (const key of new Set(location2.chain.map(entryKey))) counts.set(key, (counts.get(key) || 0) + 1);
   }
   const total = locations.filter(Boolean).length;
-  return locations.map((location) => {
-    if (!location) return null;
-    if (location.name) return location.name;
-    const chain = location.chain;
-    if (chain.length === 0) return location.fallback ? `fallback ${location.fallback}` : null;
+  return locations.map((location2) => {
+    if (!location2) return null;
+    if (location2.name) return location2.name;
+    const chain = location2.chain;
+    if (chain.length === 0) return location2.fallback ? `fallback ${location2.fallback}` : null;
     const unique = total > 1 ? chain.filter((e) => (counts.get(entryKey(e)) || 0) < total) : chain;
     const pick = unique.find((e) => e.props) || unique[0] || chain.find((e) => e.props) || chain[0];
     return entryLabel(pick);
   });
+}
+function forEachChild(fiber, visit) {
+  for (let child = fiber.child; child; child = child.sibling) visit(child);
+}
+function firstComponentInSubtree(root) {
+  const stack = [root];
+  while (stack.length) {
+    const f = stack.pop();
+    if (isComponentFiber$1(f.tag)) return f;
+    const children = [];
+    forEachChild(f, (child) => children.push(child));
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  return null;
+}
+function countComponentSubtree(root, parentIsComponent = false) {
+  if (!root) return { components: 0, subtrees: 0 };
+  const isComponent = isComponentFiber$1(root.tag);
+  let components = isComponent ? 1 : 0;
+  let subtrees = isComponent && !parentIsComponent ? 1 : 0;
+  forEachChild(root, (child) => {
+    const counts = countComponentSubtree(child, isComponent);
+    components += counts.components;
+    subtrees += counts.subtrees;
+  });
+  return { components, subtrees };
 }
 const SLICE_END_HOOKS = ["markRenderYielded", "markRenderStopped"];
 function createRenderTickTracker(options = {}) {
   const now = options.now ?? (() => performance.now());
   const maxSlices = options.maxSlices ?? 32;
   let pending = null;
-  let sliceStart = -1;
+  let sliceStart2 = -1;
   let partialPending = false;
   let lastFailure = null;
   const sources = /* @__PURE__ */ new Map();
@@ -4251,14 +4524,14 @@ function createRenderTickTracker(options = {}) {
   const prepared = /* @__PURE__ */ new WeakMap();
   const trappedInternals = /* @__PURE__ */ new Set();
   function openSlice() {
-    if (sliceStart >= 0) return;
-    sliceStart = now();
+    if (sliceStart2 >= 0) return;
+    sliceStart2 = now();
   }
   function closeSlice() {
-    if (sliceStart < 0) return;
-    const start = sliceStart;
+    if (sliceStart2 < 0) return;
+    const start = sliceStart2;
     const end = now();
-    sliceStart = -1;
+    sliceStart2 = -1;
     const duration = end - start;
     if (!pending) {
       pending = {
@@ -4290,7 +4563,7 @@ function createRenderTickTracker(options = {}) {
       const before = read2();
       if (previous == null ? void 0 : previous.set) previous.set.call(owner2, next);
       else stored = next;
-      if (sliceStart < 0) {
+      if (sliceStart2 < 0) {
         outer = before;
         openSlice();
       } else if (next === outer) {
@@ -4455,7 +4728,7 @@ function createRenderTickTracker(options = {}) {
       releases.clear();
       sources.clear();
       pending = null;
-      sliceStart = -1;
+      sliceStart2 = -1;
       partialPending = false;
     }
   };
@@ -4545,10 +4818,10 @@ function applyRecordedRenames(targets, table) {
   }
   for (const events of Object.values(targets.suspenseByCommit ?? {})) {
     for (const event of events) {
-      const location = event.location;
-      if (!location) continue;
-      if (location.fallback) location.fallback = rename(location.fallback);
-      location.chain.forEach(renameNamed);
+      const location2 = event.location;
+      if (!location2) continue;
+      if (location2.fallback) location2.fallback = rename(location2.fallback);
+      location2.chain.forEach(renameNamed);
     }
   }
   for (const screen of Object.values(targets.screenByCommit ?? {})) {
@@ -4561,11 +4834,11 @@ function applyRecordedRenames(targets, table) {
   }
   for (const samples of targets.unmountSamples ?? []) samples == null ? void 0 : samples.forEach(renameNamed);
   const seenLocations = /* @__PURE__ */ new Set();
-  for (const location of targets.interactionLocations ?? []) {
-    if (!location || seenLocations.has(location)) continue;
-    seenLocations.add(location);
-    renameNamed(location.targetFiber);
-    (_c2 = (_b2 = location.targetFiber) == null ? void 0 : _b2.ownerStack) == null ? void 0 : _c2.forEach(renameNamed);
+  for (const location2 of targets.interactionLocations ?? []) {
+    if (!location2 || seenLocations.has(location2)) continue;
+    seenLocations.add(location2);
+    renameNamed(location2.targetFiber);
+    (_c2 = (_b2 = location2.targetFiber) == null ? void 0 : _b2.ownerStack) == null ? void 0 : _c2.forEach(renameNamed);
   }
   return changed;
 }
@@ -5110,28 +5383,14 @@ function createAvalancheDetector(options = {}) {
               lastSeenHookState.delete(df);
               if (df.alternate) lastSeenHookState.delete(df.alternate);
             }
-            if (df.child) collectDeletions(df.child, dfIsComponent, branchStartDepth + 1, nextBranch);
-            if (df.sibling) collectDeletions(df.sibling, parentIsComponent, branchStartDepth, currentBranch);
+            forEachChild(df, (child) => collectDeletions(child, dfIsComponent, branchStartDepth + 1, nextBranch));
           };
           const deleted = fiber.deletions[di];
           if (perCommit.unmountSamples == null) perCommit.unmountSamples = [];
           if (perCommit.unmountSamples.length < 30) {
-            let labelFiber2 = deleted;
-            if (!isComponentFiber$1(labelFiber2.tag)) {
-              const stack = [labelFiber2];
-              labelFiber2 = null;
-              while (stack.length) {
-                const f = stack.pop();
-                if (isComponentFiber$1(f.tag)) {
-                  labelFiber2 = f;
-                  break;
-                }
-                if (f.child) stack.push(f.child);
-                if (f.sibling) stack.push(f.sibling);
-              }
-            }
+            const labelFiber2 = firstComponentInSubtree(deleted);
             if (labelFiber2) {
-              const counts = countUnmountedComponentSubtree(deleted);
+              const counts = countComponentSubtree(deleted);
               const fiberKey = labelFiber2.key;
               perCommit.unmountSamples.push({
                 name: recordedNames.nameOf(labelFiber2),
@@ -5608,23 +5867,6 @@ function createAvalancheDetector(options = {}) {
   let pendingDevtoolsUnmounts = { components: 0, subtrees: 0 };
   let pendingDevtoolsUnmountSamples = [];
   let integrationMode = "none";
-  function countUnmountedComponentSubtree(fiber, parentIsComponent = false) {
-    if (!fiber) return { components: 0, subtrees: 0 };
-    const isComponent = isComponentFiber$1(fiber.tag);
-    let components = isComponent ? 1 : 0;
-    let subtrees = isComponent && !parentIsComponent ? 1 : 0;
-    if (fiber.child) {
-      const child = countUnmountedComponentSubtree(fiber.child, isComponent);
-      components += child.components;
-      subtrees += child.subtrees;
-    }
-    if (fiber.sibling) {
-      const sibling = countUnmountedComponentSubtree(fiber.sibling, parentIsComponent);
-      components += sibling.components;
-      subtrees += sibling.subtrees;
-    }
-    return { components, subtrees };
-  }
   function summarizeHostSubtree(fiber) {
     const tags = /* @__PURE__ */ new Map();
     const testIds = /* @__PURE__ */ new Map();
@@ -5660,8 +5902,7 @@ function createAvalancheDetector(options = {}) {
         text++;
         addHint(textHints, f.memoizedProps);
       }
-      walk2(f.child);
-      walk2(f.sibling);
+      forEachChild(f, walk2);
     };
     walk2(fiber);
     return { elements, text, tagsTop: top(tags), testIdsTop: top(testIds), rolesTop: top(roles), ariaLabels, textHints };
@@ -5832,24 +6073,11 @@ function createAvalancheDetector(options = {}) {
         }
         const fiber = args[1];
         if (!fiber || pausedAt !== null) return;
-        const counts = countUnmountedComponentSubtree(fiber);
+        const counts = countComponentSubtree(fiber);
         pendingDevtoolsUnmounts.components += counts.components;
         pendingDevtoolsUnmounts.subtrees += counts.subtrees;
         if (counts.components > 0 && pendingDevtoolsUnmountSamples.length < 30) {
-          let labelFiber2 = fiber;
-          if (!isComponentFiber$1(labelFiber2.tag)) {
-            const stack = [labelFiber2];
-            labelFiber2 = null;
-            while (stack.length) {
-              const f = stack.pop();
-              if (isComponentFiber$1(f.tag)) {
-                labelFiber2 = f;
-                break;
-              }
-              if (f.child) stack.push(f.child);
-              if (f.sibling) stack.push(f.sibling);
-            }
-          }
+          const labelFiber2 = firstComponentInSubtree(fiber);
           if (labelFiber2) {
             const fiberKey = labelFiber2.key;
             pendingDevtoolsUnmountSamples.push({
@@ -7100,6 +7328,81 @@ function compileComponents(pack) {
     }
   };
 }
+function fail(path, message) {
+  throw new TypeError(`chippy pack ${path}: ${message}`);
+}
+function isObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function checkString(value, path, optional = false) {
+  if (value === void 0 && optional) return;
+  if (typeof value !== "string" || !value) fail(path, "must be a non-empty string");
+}
+function checkPattern(value, path) {
+  checkString(value, path);
+  try {
+    new RegExp(value);
+  } catch (error) {
+    fail(path, error.message);
+  }
+}
+function keyPath(path, key) {
+  return path ? `${path}.${key}` : key;
+}
+function unknownKeys(value, allowed, path) {
+  return Object.keys(value).filter((key) => !allowed.has(key)).map((key) => keyPath(path, key));
+}
+function keepKnown(value, allowed, path, skipped) {
+  const unknown = unknownKeys(value, allowed, path);
+  if (unknown.length === 0) return value;
+  skipped.push(...unknown);
+  return Object.fromEntries(Object.entries(value).filter(([key]) => allowed.has(key)));
+}
+const MATCH_KEYS = /* @__PURE__ */ new Set(["origin", "path"]);
+function checkOrigin(value, path) {
+  checkString(value, path);
+  let origin;
+  try {
+    origin = new URL(value).origin;
+  } catch {
+    fail(path, `"${String(value)}" is not an origin such as https://app.example.com`);
+  }
+  if (origin !== value) fail(path, `"${String(value)}" is not an origin; did you mean "${origin}"?`);
+}
+function readMatches(value, notes) {
+  if (!Array.isArray(value) || value.length === 0) fail("matches", "must be a non-empty list of { origin?, path? }");
+  const usable = [];
+  value.forEach((entry, index) => {
+    const path = `matches[${index}]`;
+    if (!isObject(entry)) fail(path, "must be an object");
+    if (entry.origin !== void 0) checkOrigin(entry.origin, `${path}.origin`);
+    if (entry.path !== void 0) checkPattern(entry.path, `${path}.path`);
+    const unknown = unknownKeys(entry, MATCH_KEYS, path);
+    if (unknown.length) {
+      notes.skippedKeys.push(...unknown);
+      notes.warnings.push(`${path} never fits: this Chippy does not read ${unknown.join(", ")}`);
+      return;
+    }
+    if (entry.origin === void 0 && entry.path === void 0) fail(path, "needs origin or path");
+    usable.push({
+      ...entry.origin !== void 0 && { origin: entry.origin },
+      ...entry.path !== void 0 && { path: entry.path }
+    });
+  });
+  return usable;
+}
+function packFitsUrl(matches2, href) {
+  if (!matches2) return true;
+  let url;
+  try {
+    url = new URL(href ?? "");
+  } catch {
+    return false;
+  }
+  return matches2.some(
+    (match) => (match.origin === void 0 || match.origin === url.origin) && (match.path === void 0 || new RegExp(match.path).test(url.pathname))
+  );
+}
 function compile(body, name, errors) {
   try {
     return new Function("ctx", body);
@@ -7127,28 +7430,38 @@ function compileScripts(pack) {
   const hooks = extensions.length ? extensions.map((extension) => extension.hooks) : pack.instructions ? [{ id: pack.id, instructions: pack.instructions }] : [];
   return { extensions, hooks, compileErrors };
 }
+const version = "1.1.0";
+const CHIPPY_VERSION = version;
+const PACK_SCHEMA_VERSION = 1;
+const VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+function compareVersions(a, b) {
+  const left = VERSION.exec(a);
+  const right = VERSION.exec(b);
+  if (!left || !right) throw new TypeError(`not a version: ${left ? b : a}`);
+  for (let index = 1; index <= 3; index += 1) {
+    const difference = Number(left[index]) - Number(right[index]);
+    if (difference) return difference;
+  }
+  const [leftPre, rightPre] = [left[4], right[4]];
+  if (leftPre === rightPre) return 0;
+  if (leftPre === void 0) return 1;
+  if (rightPre === void 0) return -1;
+  return leftPre.localeCompare(rightPre, "en", { numeric: true });
+}
+function needsNewerChippy(minChippy, running = CHIPPY_VERSION) {
+  if (minChippy === void 0 || !VERSION.test(running)) return false;
+  return compareVersions(running, minChippy) < 0;
+}
 const ID = /^[a-z][a-z0-9-]*$/;
-const TOP_KEYS = /* @__PURE__ */ new Set(["id", "label", "instructions", "components", "labels", "avalancheExtensions"]);
+const TOP_KEYS = /* @__PURE__ */ new Set(["id", "label", "schemaVersion", "minChippy", "matches", "instructions", "components", "labels", "avalancheExtensions"]);
 const LABEL_KEYS = /* @__PURE__ */ new Set(["for", "from", "match", "within", "nameParts", "value", "note"]);
 const LABEL_FROM = /* @__PURE__ */ new Set(["self", "parents", "children"]);
 const MAX_LABEL_WITHIN = 10;
 const RULE_KEYS = /* @__PURE__ */ new Set(["kind", "label", "accent", "match", "nameParts", "title", "fields", "data", "showError"]);
+const SELECTOR_KEYS = /* @__PURE__ */ new Set(["names", "pattern"]);
 const SCRIPT_KEYS = /* @__PURE__ */ new Set(["onInit", "onStart", "onStep", "onEnd"]);
 const EXTENSION_KEYS = /* @__PURE__ */ new Set(["instructions", ...SCRIPT_KEYS]);
 const REF = /^(name|props\.[^.\s]+|parts\.[^.\s]+)$/;
-function fail(path, message) {
-  throw new TypeError(`chippy pack ${path}: ${message}`);
-}
-function isObject(value) {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-function checkKeys(value, allowed, path) {
-  for (const key of Object.keys(value)) if (!allowed.has(key)) fail(path, `unknown key "${key}"`);
-}
-function checkString(value, path, optional = false) {
-  if (value === void 0 && optional) return;
-  if (typeof value !== "string" || !value) fail(path, "must be a non-empty string");
-}
 function checkRef(value, path) {
   const refs = Array.isArray(value) ? value : [value];
   if (refs.length === 0) fail(path, "must name at least one reference");
@@ -7156,22 +7469,22 @@ function checkRef(value, path) {
     if (typeof ref !== "string" || !REF.test(ref)) fail(path, `"${String(ref)}" is not name, props.<key>, or parts.<key>`);
   }
 }
-function checkMatch(match, path) {
+function checkSelector(match, path) {
   if (!isObject(match)) fail(path, "must be an object");
-  checkKeys(match, /* @__PURE__ */ new Set(["names", "pattern"]), path);
   const { names, pattern } = match;
-  if (names === void 0 && pattern === void 0) fail(path, "needs names or pattern");
   if (names !== void 0 && (!Array.isArray(names) || names.some((name) => typeof name !== "string" || !name))) {
     fail(`${path}.names`, "must be a list of names");
   }
-  if (pattern !== void 0) {
-    checkString(pattern, `${path}.pattern`);
-    try {
-      new RegExp(pattern);
-    } catch (error) {
-      fail(`${path}.pattern`, error.message);
-    }
-  }
+  if (pattern !== void 0) checkPattern(pattern, `${path}.pattern`);
+  const unknown = unknownKeys(match, SELECTOR_KEYS, path);
+  if (unknown.length === 0 && names === void 0 && pattern === void 0) fail(path, "needs names or pattern");
+  return unknown;
+}
+function keepRule(rule, selectorKeys, path, reading) {
+  if (selectorKeys.length === 0) return rule;
+  reading.notes.skippedKeys.push(...selectorKeys);
+  reading.notes.warnings.push(`${path} left out: its match uses ${selectorKeys.join(", ")}, which this Chippy does not read`);
+  return null;
 }
 function checkNameParts(parts, path) {
   if (parts === void 0) return;
@@ -7181,13 +7494,13 @@ function checkNameParts(parts, path) {
     fail(`${path}.keys`, "must be a list of keys");
   }
 }
-function checkLabel(rule, path) {
-  if (!isObject(rule)) fail(path, "must be an object");
-  checkKeys(rule, LABEL_KEYS, path);
+function readLabel(input, path, reading) {
+  if (!isObject(input)) fail(path, "must be an object");
+  const rule = keepKnown(input, LABEL_KEYS, path, reading.ignored);
   checkString(rule.for, `${path}.for`);
   if (rule.from !== void 0 && !LABEL_FROM.has(rule.from)) fail(`${path}.from`, "must be self, parents, or children");
   const from = rule.from ?? "self";
-  if (rule.match !== void 0 || from !== "self") checkMatch(rule.match, `${path}.match`);
+  const selectorKeys = rule.match !== void 0 || from !== "self" ? checkSelector(rule.match, `${path}.match`) : [];
   if (rule.within !== void 0) {
     const within = rule.within;
     if (typeof within !== "number" || !Number.isInteger(within) || within < 1 || within > MAX_LABEL_WITHIN) {
@@ -7197,15 +7510,16 @@ function checkLabel(rule, path) {
   checkNameParts(rule.nameParts, `${path}.nameParts`);
   checkRef(rule.value, `${path}.value`);
   checkString(rule.note, `${path}.note`, true);
+  return keepRule(rule, selectorKeys, path, reading);
 }
-function checkRule(rule, path) {
-  if (!isObject(rule)) fail(path, "must be an object");
-  checkKeys(rule, RULE_KEYS, path);
+function readRule(input, path, reading) {
+  if (!isObject(input)) fail(path, "must be an object");
+  const rule = keepKnown(input, RULE_KEYS, path, reading.ignored);
   checkString(rule.kind, `${path}.kind`);
   if (rule.kind === "suspense") fail(`${path}.kind`, "suspense is a core kind");
   checkString(rule.label, `${path}.label`, true);
   checkString(rule.accent, `${path}.accent`, true);
-  checkMatch(rule.match, `${path}.match`);
+  const selectorKeys = checkSelector(rule.match, `${path}.match`);
   checkNameParts(rule.nameParts, `${path}.nameParts`);
   if (rule.title !== void 0) checkRef(rule.title, `${path}.title`);
   if (rule.fields !== void 0) {
@@ -7221,8 +7535,36 @@ function checkRule(rule, path) {
     for (const [key, ref] of Object.entries(rule.data)) checkRef(ref, `${path}.data.${key}`);
   }
   if (rule.showError !== void 0 && typeof rule.showError !== "boolean") fail(`${path}.showError`, "must be a boolean");
+  return keepRule(rule, selectorKeys, path, reading);
 }
-function parsePack(input) {
+function readList(value, path, read2) {
+  if (!Array.isArray(value)) fail(path, "must be a list");
+  return value.map((item, index) => read2(item, `${path}[${index}]`)).filter((item) => item !== null);
+}
+function readExtensions(value, reading) {
+  if (!isObject(value)) fail("avalancheExtensions", "must be an object of named extensions");
+  const extensions = {};
+  for (const [name, input] of Object.entries(value)) {
+    const path = `avalancheExtensions.${name}`;
+    if (!ID.test(name)) fail(path, "name must match /^[a-z][a-z0-9-]*$/");
+    if (!isObject(input)) fail(path, "must be an object");
+    const extension = keepKnown(input, EXTENSION_KEYS, path, reading.ignored);
+    for (const key of EXTENSION_KEYS) checkString(extension[key], `${path}.${key}`, true);
+    extensions[name] = extension;
+  }
+  return extensions;
+}
+function readVersions(value, notes) {
+  const { schemaVersion, minChippy } = value;
+  if (schemaVersion !== void 0) {
+    if (typeof schemaVersion !== "number" || !Number.isInteger(schemaVersion) || schemaVersion < 1) fail("schemaVersion", "must be a whole number from 1");
+    if (schemaVersion > PACK_SCHEMA_VERSION) {
+      notes.warnings.push(`written for pack schema ${schemaVersion}; this Chippy reads schema ${PACK_SCHEMA_VERSION} and loads only the keys it knows`);
+    }
+  }
+  if (minChippy !== void 0 && (typeof minChippy !== "string" || !VERSION.test(minChippy))) fail("minChippy", "must be a version such as 1.2.0");
+}
+function readPack(input) {
   let value = input;
   if (typeof value === "string") {
     try {
@@ -7232,35 +7574,43 @@ function parsePack(input) {
     }
   }
   if (!isObject(value)) fail("", "must be an object");
-  checkKeys(value, TOP_KEYS, "");
-  if (typeof value.id !== "string" || !ID.test(value.id)) fail("id", "must match /^[a-z][a-z0-9-]*$/");
-  checkString(value.label, "label", true);
-  checkString(value.instructions, "instructions", true);
-  if (value.components !== void 0) {
-    if (!Array.isArray(value.components)) fail("components", "must be a list");
-    value.components.forEach((rule, index) => checkRule(rule, `components[${index}]`));
-  }
-  if (value.labels !== void 0) {
-    if (!Array.isArray(value.labels)) fail("labels", "must be a list");
-    value.labels.forEach((rule, index) => checkLabel(rule, `labels[${index}]`));
-  }
-  if (value.avalancheExtensions !== void 0) {
-    const extensions = value.avalancheExtensions;
-    if (!isObject(extensions)) fail("avalancheExtensions", "must be an object of named extensions");
-    for (const [name, extension] of Object.entries(extensions)) {
-      const path = `avalancheExtensions.${name}`;
-      if (!ID.test(name)) fail(path, "name must match /^[a-z][a-z0-9-]*$/");
-      if (!isObject(extension)) fail(path, "must be an object");
-      checkKeys(extension, EXTENSION_KEYS, path);
-      for (const key of EXTENSION_KEYS) checkString(extension[key], `${path}.${key}`, true);
-    }
-  }
-  return value;
+  const reading = { ignored: [], notes: { skippedKeys: [], warnings: [] } };
+  const pack = keepKnown(value, TOP_KEYS, "", reading.ignored);
+  if (typeof pack.id !== "string" || !ID.test(pack.id)) fail("id", "must match /^[a-z][a-z0-9-]*$/");
+  checkString(pack.label, "label", true);
+  readVersions(pack, reading.notes);
+  checkString(pack.instructions, "instructions", true);
+  const read2 = { ...pack };
+  if (pack.matches !== void 0) read2.matches = readMatches(pack.matches, reading.notes);
+  if (pack.components !== void 0) read2.components = readList(pack.components, "components", (rule, path) => readRule(rule, path, reading));
+  if (pack.labels !== void 0) read2.labels = readList(pack.labels, "labels", (rule, path) => readLabel(rule, path, reading));
+  if (pack.avalancheExtensions !== void 0) read2.avalancheExtensions = readExtensions(pack.avalancheExtensions, reading);
+  const { ignored, notes } = reading;
+  const warnings = ignored.length ? [`left out keys this Chippy does not read: ${ignored.join(", ")}`, ...notes.warnings] : notes.warnings;
+  return { pack: read2, skippedKeys: [...ignored, ...notes.skippedKeys], warnings };
 }
 const packs = /* @__PURE__ */ new Map();
+function currentUrl() {
+  return typeof location === "undefined" ? null : location.href;
+}
 function registerPack(input) {
   var _a2;
-  const pack = parsePack(input);
+  const { pack, skippedKeys, warnings } = readPack(input);
+  const tooOld = needsNewerChippy(pack.minChippy);
+  if (tooOld) warnings.push(`expects Chippy ${pack.minChippy} or newer; this is ${CHIPPY_VERSION}, so some of it may not work`);
+  const described = {
+    id: pack.id,
+    label: pack.label ?? pack.id,
+    skipped: null,
+    matches: pack.matches ?? null,
+    schemaVersion: pack.schemaVersion ?? null,
+    minChippy: pack.minChippy ?? null,
+    needsNewerChippy: tooOld,
+    skippedKeys,
+    warnings,
+    instructions: pack.instructions ?? null
+  };
+  if (!packFitsUrl(pack.matches, currentUrl())) return recordSkipped(described);
   const contextProvider = compileComponents(pack) ?? void 0;
   const { extensions, hooks, compileErrors } = compileScripts(pack);
   const initErrors = ((_a2 = packs.get(pack.id)) == null ? void 0 : _a2.unregister()) ?? [];
@@ -7282,9 +7632,7 @@ function registerPack(input) {
   });
   enablePlugins([pack.id]);
   const status = {
-    id: pack.id,
-    label: pack.label ?? pack.id,
-    instructions: pack.instructions ?? null,
+    ...described,
     kinds: ((contextProvider == null ? void 0 : contextProvider.kinds) ?? []).map((kind) => kind.kind),
     extensions: extensions.map(({ id, name }) => {
       var _a3;
@@ -7317,6 +7665,17 @@ function registerPack(input) {
       return errors;
     }
   });
+  return status;
+}
+function recordSkipped(described) {
+  var _a2;
+  const initErrors = ((_a2 = packs.get(described.id)) == null ? void 0 : _a2.unregister()) ?? [];
+  const status = { ...described, skipped: "url", kinds: [], extensions: [], compileErrors: [], initErrors };
+  const unregister = () => {
+    packs.delete(status.id);
+    return [];
+  };
+  packs.set(status.id, { status, unregister });
   return status;
 }
 function messageOf(error) {
@@ -7928,11 +8287,19 @@ function componentNamesIn(value, renames) {
 }
 const DIRECT_CHAIN_GAP_MS = 15;
 const OPERATION_PARAMS = ["operation", "operationName", "opName"];
+const GRAPHQL_PATH = /graphql/i;
+const OPERATION_NAME = /^[A-Za-z_][\w]*$/;
 const round$6 = (value) => Math.round(value * 10) / 10;
+function operationName(parsed) {
+  const named = OPERATION_PARAMS.map((name) => parsed.searchParams.get(name)).find(Boolean);
+  if (named) return named;
+  const q = parsed.searchParams.get("q");
+  return q && GRAPHQL_PATH.test(parsed.pathname) && OPERATION_NAME.test(q) ? q : null;
+}
 function endpointKey(url) {
   try {
     const parsed = new URL(url, "http://local.invalid");
-    const op = OPERATION_PARAMS.map((name) => parsed.searchParams.get(name)).find(Boolean);
+    const op = operationName(parsed);
     return parsed.origin + parsed.pathname + (op ? "?op=" + op : "");
   } catch (_) {
     return url.split("?")[0];
@@ -7953,8 +8320,8 @@ function relateRequests(requests) {
   }
   for (const request of byStart) {
     const urlKey = request.initiatorType + " " + request.url;
-    const previous = lastByUrl.get(urlKey);
-    lastByUrl.set(urlKey, request);
+    const previous = request.cached === true ? void 0 : lastByUrl.get(urlKey);
+    if (request.cached !== true) lastByUrl.set(urlKey, request);
     let chainedAfter = null;
     const viaCommit = (_a2 = request.startedAfter) == null ? void 0 : _a2.commitId;
     const landed = viaCommit === void 0 ? void 0 : landedBeforeCommit.get(viaCommit);
@@ -8173,10 +8540,10 @@ function sumByUrl(groups) {
 }
 const MIN_IDLE_GAP_MS = 100;
 const MAX_IDLE_GAPS = 10;
-function idleGaps(spans2, from, until, minMs = MIN_IDLE_GAP_MS, max = MAX_IDLE_GAPS, restarts = []) {
+function idleGaps(spans, from, until, minMs = MIN_IDLE_GAP_MS, max = MAX_IDLE_GAPS, restarts = []) {
   const gaps = [];
   let cursor = from;
-  const events = [...spans2, ...restarts.filter((t) => t > from).map((t) => ({ start: t, end: t, cause: null }))].sort((a, b) => a.start - b.start || Number(a.cause !== null) - Number(b.cause !== null) || b.end - a.end);
+  const events = [...spans, ...restarts.filter((t) => t > from).map((t) => ({ start: t, end: t, cause: null }))].sort((a, b) => a.start - b.start || Number(a.cause !== null) - Number(b.cause !== null) || b.end - a.end);
   for (const span of events) {
     if (span.start > until) break;
     if (span.cause === null) {
@@ -8314,7 +8681,7 @@ const round$4 = (n) => Math.round(n);
 function requestLabel(url) {
   try {
     const parsed = new URL(url, "http://local.invalid");
-    const op = parsed.searchParams.get("operation") || parsed.searchParams.get("operationName") || parsed.searchParams.get("opName");
+    const op = operationName(parsed);
     if (op) return op;
     const segments = parsed.pathname.split("/").filter((s) => s && !/^[0-9a-f]{16,}$/i.test(s) && !/^\d+$/.test(s));
     const tail = segments.slice(-2).join("/") || parsed.pathname;
@@ -8545,10 +8912,10 @@ function buildTimeline(report, options = {}) {
 const CONSOLE_LABEL_MAX = 140;
 const MAX_CONSOLE_ALERTS = 50;
 const ALERT_LEVELS = /* @__PURE__ */ new Set(["error", "warn"]);
-function shortLocation(location) {
-  if (!location) return null;
-  const match = /([^/]*:\d+:\d+)$/.exec(location);
-  return match ? match[1] : location;
+function shortLocation(location2) {
+  if (!location2) return null;
+  const match = /([^/]*:\d+:\d+)$/.exec(location2);
+  return match ? match[1] : location2;
 }
 function consoleLaneOf(entries, origin, end, commitStarts2, rel, maxLogs) {
   if (!Array.isArray(entries)) return { lane: [], omittedLogs: 0, summary: null };
@@ -8618,13 +8985,16 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts2, rel, max
     let label = e.name;
     let value = null;
     let chippy = false;
+    let duringChippy = null;
     if (e.entryType === "long-animation-frame" || e.entryType === "longtask") {
       kind = "frame";
       value = e.entryType === "longtask" ? round$4(Math.max(0, e.duration - 50)) : e.blockingDuration ?? null;
       const script = (_a2 = e.scripts) == null ? void 0 : _a2[0];
       label = script ? [script.invoker, script.sourceFunctionName, (_b2 = script.sourceURL) == null ? void 0 : _b2.split("/").pop()].filter(Boolean).join(" ") : "";
-      chippy = isOwnFrame(e, ownWork);
-      if (chippy) label = "Chippy";
+      const owner2 = classifyFrame(e, ownWork);
+      chippy = owner2.own;
+      if (owner2.own) label = "Chippy";
+      else duringChippy = owner2.span;
     } else if (e.entryType === "measure" && e.duration >= 1) kind = "measure";
     else if (e.entryType === "measure" || e.entryType === "mark") {
       if (marks >= maxMarks) {
@@ -8657,7 +9027,8 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts2, rel, max
       durationMs: round$4(e.duration || 0),
       value,
       commits: commitStarts2.filter((c) => c.start >= e.startTime && c.start <= end).map((c) => c.id),
-      ...chippy && { chippy: true }
+      ...chippy && { chippy: true },
+      ...duringChippy && { duringChippy }
     });
   }
   return { lane, omittedMarks };
@@ -8774,6 +9145,11 @@ function renderText(result) {
   if (ownFrames.length) {
     header.push(`Chippy's own long frames, left out of the totals: ${ownFrames.length}, ${Math.round(ownFrames.reduce((sum, p2) => sum + (p2.value ?? 0), 0))}ms blocking.`);
   }
+  const duringOwn = frames.filter((p2) => p2.duringChippy);
+  if (duringOwn.length) {
+    const commands = [...new Set(duringOwn.map((p2) => p2.duringChippy))].join(", ");
+    header.push(`Page long frames during a Chippy command, kept in the totals: ${duringOwn.length} (${commands}).`);
+  }
   const cs = result.console;
   if (cs && cs.errors + cs.warnings > 0) {
     const fe = cs.firstError;
@@ -8855,14 +9231,14 @@ function buildDomDiffView(report, options = {}) {
     const changes = pattern ? diff.changes.filter((change) => pattern.test(searchable(change))) : diff.changes;
     if (changes.length) matched.push({ commitId, diff, changes });
   }
-  const listed = matched.slice(0, top);
+  const listed2 = matched.slice(0, top);
   const startOf = (id) => {
     var _a3, _b3;
     const start = (_b3 = (_a3 = report.commitTimings) == null ? void 0 : _a3[String(id)]) == null ? void 0 : _b3.startTime;
     return typeof start === "number" && Number.isFinite(start) ? start : null;
   };
-  const origin = listed.length ? startOf(listed[0].commitId) : null;
-  const commits = listed.map(({ commitId, diff, changes }) => {
+  const origin = listed2.length ? startOf(listed2[0].commitId) : null;
+  const commits = listed2.map(({ commitId, diff, changes }) => {
     const startTime = startOf(commitId);
     return {
       commitId,
@@ -8908,9 +9284,9 @@ function tupleToStats(tuple) {
 }
 function compactLatestAction(action) {
   if (!action || typeof action !== "object") return action ?? null;
-  const location = action.location && typeof action.location === "object" ? action.location : {};
-  const dom = location.dom && typeof location.dom === "object" ? location.dom : {};
-  const targetFiber = location.targetFiber && typeof location.targetFiber === "object" ? location.targetFiber : null;
+  const location2 = action.location && typeof action.location === "object" ? action.location : {};
+  const dom = location2.dom && typeof location2.dom === "object" ? location2.dom : {};
+  const targetFiber = location2.targetFiber && typeof location2.targetFiber === "object" ? location2.targetFiber : null;
   const ownerStack = Array.isArray(targetFiber == null ? void 0 : targetFiber.ownerStack) ? targetFiber.ownerStack : [];
   return {
     lastCommitId: Number(action.lastCommitId ?? 0),
@@ -9016,6 +9392,13 @@ const round$2 = (value) => Math.round(value * 10) / 10;
 function commitStarts(report) {
   return Object.entries(report.commitTimings ?? {}).map(([id, timing]) => ({ id: Number(id), start: Number(timing == null ? void 0 : timing.startTime) })).filter((c) => Number.isFinite(c.id) && Number.isFinite(c.start)).sort((a, b) => a.start - b.start);
 }
+const isFrame = (e) => e.entryType === "long-animation-frame" || e.entryType === "longtask";
+function ownershipOf(report, entry) {
+  if (!isFrame(entry)) return {};
+  const owner2 = classifyFrame(entry, report.ownWork);
+  if (!owner2.span) return {};
+  return owner2.own ? { chippy: owner2.span } : { duringChippy: owner2.span };
+}
 function linkPerfEntries(report, entries = report.perfEntries ?? []) {
   const commits = commitStarts(report);
   return entries.map((entry) => {
@@ -9034,7 +9417,8 @@ function linkPerfEntries(report, entries = report.perfEntries ?? []) {
         during: during.slice(0, MAX_LINKED_COMMITS),
         duringCount: during.length,
         before: before ? { commitId: before.id, gapMs: round$2(from - before.start) } : null
-      }
+      },
+      ...ownershipOf(report, entry)
     };
   });
 }
@@ -9056,11 +9440,22 @@ function cumulativeLayoutShift(shifts) {
   return Math.round(best * 1e4) / 1e4;
 }
 function perfSummary(report, entries = report.perfEntries ?? []) {
+  var _a2, _b2;
   const of = (type) => entries.filter((e) => e.entryType === type);
-  const own = (e) => isOwnFrame(e, report.ownWork);
+  const owners = new Map(entries.filter(isFrame).map((e) => [e, classifyFrame(e, report.ownWork)]));
+  const own = (e) => {
+    var _a3;
+    return ((_a3 = owners.get(e)) == null ? void 0 : _a3.own) === true;
+  };
   const blockingOf = (e) => e.entryType === "longtask" ? Math.max(0, e.duration - 50) : e.blockingDuration ?? 0;
   const allLong = [...of("long-animation-frame"), ...of("long-animation-frame").length ? [] : of("longtask")];
   const chippyLong = allLong.filter(own);
+  const overlapping = allLong.filter((e) => {
+    const o = owners.get(e);
+    return !!o && !o.own && o.span !== null;
+  }).length;
+  const windowStart = Number((_b2 = (_a2 = report.meta) == null ? void 0 : _a2.perf) == null ? void 0 : _b2.windowStart);
+  const spans = (report.ownWork ?? []).filter((span) => !Number.isFinite(windowStart) || span.end >= windowStart).length;
   const frames = of("long-animation-frame").filter((e) => !own(e));
   const tasks = of("longtask").filter((e) => !own(e));
   const events = of("event");
@@ -9082,7 +9477,7 @@ function perfSummary(report, entries = report.perfEntries ?? []) {
     layoutShifts: of("layout-shift").length,
     longFrames: frames.length || tasks.length,
     totalBlockingMs: round$2(blocking),
-    chippyFrames: { count: chippyLong.length, blockingMs: round$2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)) },
+    chippyFrames: { count: chippyLong.length, blockingMs: round$2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)), overlapping, spans },
     worstFrame: worstLinked ? {
       id: worstLinked.id,
       startTime: worstLinked.startTime,
@@ -9775,7 +10170,7 @@ async function evalAvalancheWithNames(command, api2, mod, budgetMs = nameBudgetF
   if (types.length === 0) return first;
   const stats = await warmComponentTypes(types, budgetMs);
   if (!stats) return first;
-  const again = stats.named > 0 ? evalAvalanche(command, api2, mod) : first;
+  const again = stats.named > 0 ? busyOwnWork("eval-avalanche", () => evalAvalanche(command, api2, mod)) : first;
   return { ...again, nameRecovery: stats };
 }
 const GREP_SCOPES = ["props", "state", "debug"];
@@ -12669,13 +13064,13 @@ const api = {
     const integrationMode = detector ? ((_b2 = detector.getIntegrationMode) == null ? void 0 : _b2.call(detector)) ?? "none" : "none";
     const detectionMode = installed && detector ? detector.getDetectionLevel() : null;
     const metricsAdapter = detector ? ((_c2 = detector.getMetricsAdapterId) == null ? void 0 : _c2.call(detector)) ?? null : ((_d2 = getCommitMetricsAdapter()) == null ? void 0 : _d2.id) ?? null;
-    const packs2 = listPacks().map(({ id, label, instructions, extensions, compileErrors, initErrors }) => ({ id, label, instructions, extensions, compileErrors, initErrors }));
+    const packs2 = listPacks().map(({ kinds: _kinds, ...pack }) => pack);
     let hooks = null;
     try {
       hooks = summarizeHookResults(detector == null ? void 0 : detector.hookResults());
     } catch (_) {
     }
-    return { installed, paused, pausedAt, hasMetricsGlobal, commitCount, integrationMode, detectionMode, metricsAdapter, networkRequests, perfEntries, consoleEntries, renderedEvidence, packs: packs2, hooks };
+    return { installed, chippyVersion: CHIPPY_VERSION, paused, pausedAt, hasMetricsGlobal, commitCount, integrationMode, detectionMode, metricsAdapter, networkRequests, perfEntries, consoleEntries, renderedEvidence, packs: packs2, hooks };
   },
   registerCommitMetricsAdapter,
   enablePlugins,

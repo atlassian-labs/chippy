@@ -15,6 +15,9 @@
  */
 
 import { createModuleMapCache, fetchModuleFromPage, type ModuleMapCache } from './module-maps';
+import { busyOwnWork } from '../avalanche/own-work';
+import { createScriptIndex, type ScriptIndex } from './anchor-index';
+import { yieldIfDue } from './page-yield';
 import { referencedNames } from './component-references';
 import {
   lineStartsOf,
@@ -187,6 +190,7 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
   const settled = new WeakMap<Fn, ComponentOrigin>();
   const pending = new WeakMap<Fn, Promise<ComponentOrigin>>();
   const lineStarts = new Map<string, number[]>();
+  const indexes = new Map<string, { code: string; index: ScriptIndex }>();
   const located = new WeakMap<Fn, { text: string; found: Occurrence[] }>();
   const referenced = new WeakMap<Fn, Promise<ReadonlySet<string> | null>>();
   const stats = { functions: 0, scripts: 0, resolved: 0 };
@@ -212,24 +216,33 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
     return starts;
   }
 
+  function indexOf(key: string, code: string): ScriptIndex {
+    let entry = indexes.get(key);
+    if (!entry || entry.code !== code) {
+      entry = { code, index: createScriptIndex(code, (work) => busyOwnWork('name-recovery', work)) };
+      indexes.set(key, entry);
+    }
+    return entry.index;
+  }
+
   /**
    * Every occurrence of `text` across the loaded scripts, up to the cap. Only
-   * scripts that hold the text have their source maps fetched.
+   * scripts that hold the text have their source maps fetched. Yields to the
+   * page between scripts once a slice of work has run.
    */
   async function locateAll(text: string): Promise<{ found: Occurrence[]; count: number }> {
     const found: Occurrence[] = [];
     let count = 0;
     for (const script of deps.listScripts()) {
+      await yieldIfDue();
       const code = await codeOf(script);
       if (!code) continue;
-      let offset = code.indexOf(text);
-      if (offset === -1) continue;
+      const offsets = await indexOf(script.key, code).offsetsOf(text, MAX_OCCURRENCES - count);
+      if (offsets.length === 0) continue;
       const module = await mapsFor(script);
       if (!module) continue;
-      for (; offset !== -1 && count < MAX_OCCURRENCES; offset = code.indexOf(text, offset + text.length)) {
-        count += 1;
-        found.push({ script, module, offset });
-      }
+      for (const offset of offsets) found.push({ script, module, offset });
+      count += offsets.length;
       if (count >= MAX_OCCURRENCES) break;
     }
     return { found, count };
@@ -247,9 +260,11 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
     const { found, count } = await locateAll(text);
     if (found.length === 0) return base;
     located.set(fn, { text, found });
-    const named = found.map((occurrence) =>
-      nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
-    return combineOccurrences(named, base, count);
+    return busyOwnWork('name-recovery', () => {
+      const named = found.map((occurrence) =>
+        nameOccurrence(text, occurrence, startsOf(occurrence.script.key, occurrence.module.code)));
+      return combineOccurrences(named, base, count);
+    });
   }
 
   function unsupported(generatedName: string | null, status: OriginStatus): ComponentOrigin {
@@ -289,12 +304,14 @@ export function createComponentOriginResolver(deps: ComponentOriginDeps): Compon
       answer = resolve(fn).then((origin) => {
         const where = located.get(fn);
         if (origin.status !== 'resolved' || !origin.name || !where) return null;
-        const names = new Set<string>();
-        for (const occurrence of where.found) {
-          const starts = startsOf(occurrence.script.key, occurrence.module.code);
-          for (const name of referencedNames(where.text, occurrence, starts)) names.add(name);
-        }
-        return names;
+        return busyOwnWork('name-recovery', () => {
+          const names = new Set<string>();
+          for (const occurrence of where.found) {
+            const starts = startsOf(occurrence.script.key, occurrence.module.code);
+            for (const name of referencedNames(where.text, occurrence, starts)) names.add(name);
+          }
+          return names;
+        });
       }).catch(() => null);
       referenced.set(fn, answer);
     }
@@ -319,13 +336,31 @@ function isChippyAsset(url: URL): boolean {
   return url.pathname.startsWith('/__chippy/') || url.protocol === 'chrome-extension:' || url.protocol === 'moz-extension:';
 }
 
-/** Scripts the current document loaded: script elements, then script resources. */
+type PageScope = {
+  location?: { href?: string };
+  document?: { scripts?: ArrayLike<{ src?: string; text?: string }> };
+  performance?: { getEntriesByType?: (type: string) => Array<{ name: string; initiatorType?: string }> };
+};
+
+let listed: { key: string; scripts: ScriptRef[] } | null = null;
+
+/**
+ * Scripts the current document loaded: script elements, then script
+ * resources. Name recovery asks once per component type, so the list is kept
+ * until the page's URL, script elements, or resource entries change.
+ */
 export function listPageScripts(): ScriptRef[] {
-  const scope = globalThis as {
-    location?: { href?: string };
-    document?: { scripts?: ArrayLike<{ src?: string; text?: string }> };
-    performance?: { getEntriesByType?: (type: string) => Array<{ name: string; initiatorType?: string }> };
-  };
+  const scope = globalThis as PageScope;
+  let resources: Array<{ name: string; initiatorType?: string }> = [];
+  try {
+    resources = scope.performance?.getEntriesByType?.('resource') ?? [];
+  } catch {}
+  const key = `${scope.location?.href}|${scope.document?.scripts?.length ?? 0}|${resources.length}`;
+  if (listed?.key !== key) listed = { key, scripts: readPageScripts(scope, resources) };
+  return listed.scripts;
+}
+
+function readPageScripts(scope: PageScope, resources: Array<{ name: string; initiatorType?: string }>): ScriptRef[] {
   const base = scope.location?.href;
   if (!base) return [];
   const out: ScriptRef[] = [];
@@ -352,11 +387,7 @@ export function listPageScripts(): ScriptRef[] {
       out.push({ key: `inline:${index}`, url: base, text: script.text });
     }
   });
-  try {
-    for (const entry of scope.performance?.getEntriesByType?.('resource') ?? []) {
-      add(entry.name, entry.initiatorType ?? '');
-    }
-  } catch {}
+  for (const entry of resources) add(entry.name, entry.initiatorType ?? '');
   return out;
 }
 
@@ -553,6 +584,7 @@ export async function warmComponentTypes(
       stats.skipped += 1;
       continue;
     }
+    await yieldIfDue();
     const origin = await resolver.resolve(type);
     stats.statuses[origin.status] = (stats.statuses[origin.status] ?? 0) + 1;
     if (origin.status === 'resolved') stats.resolved += 1;

@@ -78,6 +78,7 @@ import { createAvalancheHookRunner, type AvalancheHookResult } from './avalanche
 import { createScreenCapture } from './screen-changes';
 import { createDomDiffCapture } from './dom-diff';
 import { describeSuspenseLocation } from './suspense-location';
+import { countComponentSubtree, firstComponentInSubtree, forEachChild } from './deletion-subtree';
 import { createRenderTickTracker } from './render-ticks';
 import { createRenderedNames, type ComponentRename } from './rendered-names';
 import { applyRecordedRenames, createNameLedger } from './recorded-names';
@@ -754,9 +755,10 @@ export function createAvalancheDetector(options: DetectorOptions = {}) {
       if ((fiber.flags & ChildDeletion) !== 0 && fiber.deletions && fiber.deletions.length > 0) {
         for (let di = 0; di < fiber.deletions.length; di++) {
           const deleted = fiber.deletions[di];
-          // Walk the entire deleted subtree to collect all component fibers being removed.
+          // Walk the deleted subtree to collect all component fibers being removed.
           // We track whether a fiber's parent (in the deleted subtree) is also a component
-          // so we can identify branch starts.
+          // so we can identify branch starts. The walk follows `.sibling` only below
+          // the deletion root: the root's own sibling is usually still mounted.
           function collectDeletions(
             df: Fiber,
             parentIsComponent: boolean,
@@ -793,27 +795,16 @@ export function createAvalancheDetector(options: DetectorOptions = {}) {
               lastSeenHookState.delete(df);
               if (df.alternate) lastSeenHookState.delete(df.alternate);
             }
-            if (df.child) collectDeletions(df.child, dfIsComponent, branchStartDepth + 1, nextBranch);
-            if (df.sibling) collectDeletions(df.sibling, parentIsComponent, branchStartDepth, currentBranch);
+            forEachChild(df, child => collectDeletions(child, dfIsComponent, branchStartDepth + 1, nextBranch));
           }
           // Add one branch-level sample for the deleted subtree. React can hand us
           // a host/text wrapper as the deletion root, so find the first component
           // descendant to label the branch.
           if (perCommit.unmountSamples == null) perCommit.unmountSamples = [];
           if (perCommit.unmountSamples.length < 30) {
-            let labelFiber: Fiber | null = deleted;
-            if (!isComponentFiber(labelFiber.tag)) {
-              const stack: Fiber[] = [labelFiber];
-              labelFiber = null;
-              while (stack.length) {
-                const f = stack.pop()!;
-                if (isComponentFiber(f.tag)) { labelFiber = f; break; }
-                if (f.child) stack.push(f.child);
-                if (f.sibling) stack.push(f.sibling);
-              }
-            }
+            const labelFiber = firstComponentInSubtree(deleted);
             if (labelFiber) {
-              const counts = countUnmountedComponentSubtree(deleted);
+              const counts = countComponentSubtree(deleted);
               const fiberKey = (labelFiber as unknown as { key?: string | number | null }).key;
               perCommit.unmountSamples.push({
                 name: recordedNames.nameOf(labelFiber),
@@ -1511,24 +1502,6 @@ export function createAvalancheDetector(options: DetectorOptions = {}) {
   // Returns to 'none' only on uninstall.
   let integrationMode: IntegrationMode = 'none';
 
-  function countUnmountedComponentSubtree(fiber: Fiber | null, parentIsComponent = false): { components: number; subtrees: number } {
-    if (!fiber) return { components: 0, subtrees: 0 };
-    const isComponent = isComponentFiber(fiber.tag);
-    let components = isComponent ? 1 : 0;
-    let subtrees = isComponent && !parentIsComponent ? 1 : 0;
-    if (fiber.child) {
-      const child = countUnmountedComponentSubtree(fiber.child, isComponent);
-      components += child.components;
-      subtrees += child.subtrees;
-    }
-    if (fiber.sibling) {
-      const sibling = countUnmountedComponentSubtree(fiber.sibling, parentIsComponent);
-      components += sibling.components;
-      subtrees += sibling.subtrees;
-    }
-    return { components, subtrees };
-  }
-
   function summarizeHostSubtree(fiber: Fiber | null): {
     elements: number;
     text: number;
@@ -1572,8 +1545,7 @@ export function createAvalancheDetector(options: DetectorOptions = {}) {
         text++;
         addHint(textHints, f.memoizedProps);
       }
-      walk(f.child);
-      walk(f.sibling);
+      forEachChild(f, walk);
     };
     walk(fiber);
     return { elements, text, tagsTop: top(tags), testIdsTop: top(testIds), rolesTop: top(roles), ariaLabels, textHints };
@@ -1791,23 +1763,13 @@ export function createAvalancheDetector(options: DetectorOptions = {}) {
         }
         const fiber = args[1] as Fiber | undefined;
         if (!fiber || pausedAt !== null) return;
-        const counts = countUnmountedComponentSubtree(fiber);
+        const counts = countComponentSubtree(fiber);
         pendingDevtoolsUnmounts.components += counts.components;
         pendingDevtoolsUnmounts.subtrees += counts.subtrees;
         if (counts.components > 0 && pendingDevtoolsUnmountSamples.length < 30) {
           // Find the topmost component fiber in the deleted subtree (could be the
           // root fiber itself, or a descendant if React handed us a host wrapper).
-          let labelFiber: Fiber | null = fiber;
-          if (!isComponentFiber(labelFiber.tag)) {
-            const stack: Fiber[] = [labelFiber];
-            labelFiber = null;
-            while (stack.length) {
-              const f = stack.pop()!;
-              if (isComponentFiber(f.tag)) { labelFiber = f; break; }
-              if (f.child) stack.push(f.child);
-              if (f.sibling) stack.push(f.sibling);
-            }
-          }
+          const labelFiber = firstComponentInSubtree(fiber);
           if (labelFiber) {
             const fiberKey = (labelFiber as unknown as { key?: string | number | null }).key;
             pendingDevtoolsUnmountSamples.push({

@@ -277,6 +277,9 @@ function inlineSourceMapOf(url) {
   }
 }
 
+// src/avalanche/own-work.ts
+var STORE = Symbol.for("chippy.ownWork");
+
 // src/chippy-bridge/module-maps.ts
 function parseUrl(url, base) {
   try {

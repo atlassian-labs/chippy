@@ -125,6 +125,8 @@ Chippy ships no product packs. A pack has these parts, all optional except `id`:
 | Field | Becomes |
 | --- | --- |
 | `id`, `label` | The plugin id and its label. A pack whose id matches a built-in plugin replaces it. |
+| `matches` | The pages the pack is for, as `[{ "origin": ..., "path": ... }]`. Without it, the pack runs on every page where it is active. |
+| `schemaVersion`, `minChippy` | The pack format the pack was written for (this Chippy reads `1`) and the oldest Chippy version it expects, such as `"1.2.0"`. |
 | `instructions` | Markdown for agents on how to read the pack's data. It appears in `status().packs` and in every report the pack contributes to. |
 | `components` | Component rules compiled into a context provider. |
 | `labels` | How the application names its boundaries, read by page scripts as `ref.label`. |
@@ -133,6 +135,8 @@ Chippy ships no product packs. A pack has these parts, all optional except `id`:
 ```json
 {
   "id": "regions",
+  "schemaVersion": 1,
+  "matches": [{ "origin": "https://app.example.com", "path": "^/(projects|reports)/" }],
   "instructions": "A `region` boundary names the owning area; `teamName` is its owner. `hooks[\"regions.counters\"].steps[commitId]` is the change in `window.__APP_COUNTERS` during that commit.",
   "components": [
     {
@@ -233,6 +237,56 @@ script is recorded in `errors` and never stops capture; an `onStep` that fails
 `new Function`, so a page whose Content Security Policy forbids `unsafe-eval`
 reports the compile error in `status().packs[].compileErrors` and from each phase.
 
+**Scoping a pack to its pages.** `matches` lists the pages a pack is for.
+An entry fits when every key it sets fits: `origin` must equal the page's
+origin exactly (`https://app.example.com`, with no path or trailing slash), and
+`path` is a regular expression tested against the page's path
+(`location.pathname`, without the query or hash). The pack runs when any entry
+fits. Use it when products share a host, or to keep a pack off pages it does
+not understand:
+
+```json
+"matches": [
+  { "origin": "https://app.example.com", "path": "^/projects/" },
+  { "origin": "http://localhost:3000" }
+]
+```
+
+A pack whose `matches` do not fit runs nothing: no `onInit`, no component
+rules, and no Avalanche extensions. It is still listed in `status().packs` with
+`skipped: "url"`, so an agent can tell a pack that was not meant for the page
+from one that failed to load. A skipped pack replaces a loaded pack with the
+same id, cleanup included.
+
+Chippy checks `matches` once, when the pack registers. A route change in a
+single-page app does not re-check it, and a pack that registered keeps running
+its per-commit scripts after the route changes. `onInit`, the component rules,
+and the extensions are one unit: the recording scripts read what `onInit` set
+up, and a startup pack's `onInit` has to run before the page's scripts. Gating
+only the per-commit scripts by route would run them without their setup, or
+skip commits a recording already counts. To rescope after navigating, reload
+the page, or register the pack again with `registerPack`.
+
+**Versions and newer packs.** A pack can be shared by people whose extensions
+are on different Chippy versions, so loading is tolerant. A key this Chippy
+does not read, on the pack, a component or label rule, or an extension, is left
+out and the rest of the pack loads; `status().packs[].skippedKeys` lists each
+one as a path such as `components[1].newKey`, and `warnings` says what was left
+out. A malformed value of a known key still rejects the pack. Two kinds of
+unknown key leave out more than the key, because an older Chippy cannot tell
+whether the key narrows the selection:
+
+- an unknown key in a rule's `match` leaves out that rule;
+- an unknown key in a `matches` entry makes that entry never fit, so a pack
+  with no other fitting entry is skipped rather than run on too many pages.
+
+Set `minChippy` to the oldest Chippy version a pack needs: the version of the
+`@atlassian/chippy` package the runtime was built from, which the page reports
+as `status().chippyVersion`. An older Chippy still loads the
+pack, sets `needsNewerChippy: true` on its status, and adds a warning that names
+both versions. `schemaVersion` records the pack format; a pack with a
+`schemaVersion` newer than this Chippy reads also loads, with a warning.
+
 **Loading packs.**
 
 | Route | When it applies |
@@ -243,9 +297,9 @@ reports the compile error in `status().packs[].compileErrors` and from each phas
 | `__AVALANCHE__.registerPack(pack)`, `unregisterPack(id)`, `listPacks()` | Immediately, for the current page only. A pack loaded during a recording steps from the next commit without running `onStart`; reset the recording for a full run. |
 
 Packs loaded at startup that fail validation are listed in
-`window.__CHIPPY_PACK_RESULTS__`. A pack runs page script on every origin where
-Chippy is enabled, so load only packs you trust. The page cannot write packs
-into the extension's storage.
+`window.__CHIPPY_PACK_RESULTS__`. Without `matches`, a pack runs page script on
+every origin where Chippy is enabled, so load only packs you trust. The page
+cannot write packs into the extension's storage.
 
 ## Packing a custom build
 

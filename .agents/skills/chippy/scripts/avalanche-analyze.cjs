@@ -147,14 +147,62 @@ function consoleForCommit(report, commitId, maxItems = DEFAULT_CONSOLE_TOP) {
 }
 
 // src/avalanche/own-work.ts
-function isOwnFrame(frame, own) {
-  const scripts = frame.scripts ?? [];
-  const pageScriptMs = scripts.reduce((sum, script) => sum + (script.chippy ? 0 : script.duration || 0), 0);
-  if (pageScriptMs * 2 >= frame.duration) return false;
-  if (scripts.some((script) => script.chippy)) return true;
+var STIMULUS_COMMANDS = /* @__PURE__ */ new Set([
+  "page-click",
+  "fiber-invoke",
+  "fiber-schedule-update",
+  "eval-script",
+  "reload",
+  "storybook-force-remount"
+]);
+var STORE = Symbol.for("chippy.ownWork");
+var isStimulusSpan = (span) => STIMULUS_COMMANDS.has(span.label);
+var overlaps = (span, from, to) => span.start < to && span.end > from;
+function coveredMs(spans, from, to) {
+  const parts = spans.filter((span) => overlaps(span, from, to)).map((span) => [Math.max(from, span.start), Math.min(to, span.end)]).sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let reach = from;
+  for (const [start, end] of parts) {
+    const begin = Math.max(start, reach);
+    if (end > begin) total += end - begin;
+    reach = Math.max(reach, end);
+  }
+  return total;
+}
+function widest(spans, from, to) {
+  let best = spans[0];
+  let bestMs = -1;
+  for (const span of spans) {
+    const ms2 = Math.min(to, span.end) - Math.max(from, span.start);
+    if (ms2 > bestMs || ms2 === bestMs && span.start < best.start) {
+      best = span;
+      bestMs = ms2;
+    }
+  }
+  return best;
+}
+function classifyFrame(frame, own) {
   const from = frame.startTime;
   const to = frame.startTime + frame.duration;
-  return !!own?.some((span) => span.start < to && span.end > from);
+  const near = (own ?? []).filter((span) => overlaps(span, from, to));
+  const reads = near.filter((span) => !isStimulusSpan(span));
+  const busy = reads.filter((span) => span.busy);
+  const during = (near.find(isStimulusSpan) ?? near.find((span) => !span.busy) ?? near[0])?.label ?? null;
+  if (busy.length && coveredMs(busy, from, to) * 2 >= frame.duration) return { own: true, span: widest(busy, from, to).label };
+  const scripts = frame.scripts ?? [];
+  let pageScriptMs = 0;
+  for (const script of scripts) {
+    if (script.chippy) continue;
+    const duration = script.duration || 0;
+    const start = typeof script.startTime === "number" ? script.startTime : from;
+    const end = typeof script.startTime === "number" ? script.startTime + duration : to;
+    pageScriptMs += Math.max(0, duration - (busy.length ? coveredMs(busy, start, end) : 0));
+  }
+  if (pageScriptMs * 2 >= frame.duration) return { own: false, span: during };
+  if (near.some(isStimulusSpan)) return { own: false, span: during };
+  if (scripts.some((script) => script.chippy)) return { own: true, span: reads[0]?.label ?? "chippy-script" };
+  if (reads.length) return { own: true, span: reads[0].label };
+  return { own: false, span: during };
 }
 
 // src/avalanche/perf-signals.ts
@@ -163,6 +211,13 @@ var MAX_LINKED_COMMITS = 10;
 var round2 = (value) => Math.round(value * 10) / 10;
 function commitStarts2(report) {
   return Object.entries(report.commitTimings ?? {}).map(([id, timing]) => ({ id: Number(id), start: Number(timing?.startTime) })).filter((c) => Number.isFinite(c.id) && Number.isFinite(c.start)).sort((a, b) => a.start - b.start);
+}
+var isFrame = (e) => e.entryType === "long-animation-frame" || e.entryType === "longtask";
+function ownershipOf(report, entry) {
+  if (!isFrame(entry)) return {};
+  const owner = classifyFrame(entry, report.ownWork);
+  if (!owner.span) return {};
+  return owner.own ? { chippy: owner.span } : { duringChippy: owner.span };
 }
 function linkPerfEntries(report, entries = report.perfEntries ?? []) {
   const commits = commitStarts2(report);
@@ -182,7 +237,8 @@ function linkPerfEntries(report, entries = report.perfEntries ?? []) {
         during: during.slice(0, MAX_LINKED_COMMITS),
         duringCount: during.length,
         before: before ? { commitId: before.id, gapMs: round2(from - before.start) } : null
-      }
+      },
+      ...ownershipOf(report, entry)
     };
   });
 }
@@ -205,10 +261,17 @@ function cumulativeLayoutShift(shifts) {
 }
 function perfSummary(report, entries = report.perfEntries ?? []) {
   const of = (type) => entries.filter((e) => e.entryType === type);
-  const own = (e) => isOwnFrame(e, report.ownWork);
+  const owners = new Map(entries.filter(isFrame).map((e) => [e, classifyFrame(e, report.ownWork)]));
+  const own = (e) => owners.get(e)?.own === true;
   const blockingOf = (e) => e.entryType === "longtask" ? Math.max(0, e.duration - 50) : e.blockingDuration ?? 0;
   const allLong = [...of("long-animation-frame"), ...of("long-animation-frame").length ? [] : of("longtask")];
   const chippyLong = allLong.filter(own);
+  const overlapping = allLong.filter((e) => {
+    const o = owners.get(e);
+    return !!o && !o.own && o.span !== null;
+  }).length;
+  const windowStart = Number(report.meta?.perf?.windowStart);
+  const spans = (report.ownWork ?? []).filter((span) => !Number.isFinite(windowStart) || span.end >= windowStart).length;
   const frames = of("long-animation-frame").filter((e) => !own(e));
   const tasks = of("longtask").filter((e) => !own(e));
   const events = of("event");
@@ -230,7 +293,7 @@ function perfSummary(report, entries = report.perfEntries ?? []) {
     layoutShifts: of("layout-shift").length,
     longFrames: frames.length || tasks.length,
     totalBlockingMs: round2(blocking),
-    chippyFrames: { count: chippyLong.length, blockingMs: round2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)) },
+    chippyFrames: { count: chippyLong.length, blockingMs: round2(chippyLong.reduce((sum, e) => sum + blockingOf(e), 0)), overlapping, spans },
     worstFrame: worstLinked ? {
       id: worstLinked.id,
       startTime: worstLinked.startTime,
@@ -372,6 +435,98 @@ function describeGapEnd(end) {
   return `long frame ${end.label}`;
 }
 
+// src/avalanche/request-relations.ts
+var DIRECT_CHAIN_GAP_MS = 15;
+var OPERATION_PARAMS = ["operation", "operationName", "opName"];
+var GRAPHQL_PATH = /graphql/i;
+var OPERATION_NAME = /^[A-Za-z_][\w]*$/;
+var round3 = (value) => Math.round(value * 10) / 10;
+function operationName(parsed) {
+  const named = OPERATION_PARAMS.map((name) => parsed.searchParams.get(name)).find(Boolean);
+  if (named) return named;
+  const q = parsed.searchParams.get("q");
+  return q && GRAPHQL_PATH.test(parsed.pathname) && OPERATION_NAME.test(q) ? q : null;
+}
+function endpointKey(url) {
+  try {
+    const parsed = new URL(url, "http://local.invalid");
+    const op = operationName(parsed);
+    return parsed.origin + parsed.pathname + (op ? "?op=" + op : "");
+  } catch (_) {
+    return url.split("?")[0];
+  }
+}
+function relateRequests(requests) {
+  const byStart = requests.slice().sort((a, b) => a.startTime - b.startTime || a.id - b.id);
+  const out = /* @__PURE__ */ new Map();
+  const lastByUrl = /* @__PURE__ */ new Map();
+  const byEndpoint = /* @__PURE__ */ new Map();
+  const landedBeforeCommit = /* @__PURE__ */ new Map();
+  for (const request of byStart) {
+    if (request.landedBefore) {
+      const prior = landedBeforeCommit.get(request.landedBefore.commitId);
+      if (!prior || request.endTime > prior.endTime) landedBeforeCommit.set(request.landedBefore.commitId, request);
+    }
+  }
+  for (const request of byStart) {
+    const urlKey = request.initiatorType + " " + request.url;
+    const previous = request.cached === true ? void 0 : lastByUrl.get(urlKey);
+    if (request.cached !== true) lastByUrl.set(urlKey, request);
+    let chainedAfter = null;
+    const viaCommit = request.startedAfter?.commitId;
+    const landed = viaCommit === void 0 ? void 0 : landedBeforeCommit.get(viaCommit);
+    if (viaCommit !== void 0 && landed && landed.id !== request.id && landed.endTime <= request.startTime) {
+      chainedAfter = { id: landed.id, viaCommit, gapMs: round3(request.startTime - landed.endTime) };
+    } else {
+      const commitEnd = request.startedAfter ? request.startTime - request.startedAfter.gapMs : -Infinity;
+      let best = null;
+      for (const other of byStart) {
+        if (other.startTime >= request.startTime) break;
+        const gap = request.startTime - other.endTime;
+        if (gap >= 0 && gap <= DIRECT_CHAIN_GAP_MS && other.endTime >= commitEnd && (!best || other.endTime > best.endTime)) best = other;
+      }
+      if (best) chainedAfter = { id: best.id, viaCommit: null, gapMs: round3(request.startTime - best.endTime) };
+    }
+    out.set(request.id, {
+      repeatOf: previous ? { id: previous.id, gapMs: round3(request.startTime - previous.startTime) } : null,
+      landedAfterNewer: null,
+      chainedAfter
+    });
+    const endpoint = endpointKey(request.url) + " " + request.initiatorType;
+    const peers = byEndpoint.get(endpoint) ?? [];
+    for (const older of peers) {
+      if (older.endTime <= request.endTime || older.startTime >= request.startTime) continue;
+      const relation = out.get(older.id);
+      const lateMs = round3(older.endTime - request.endTime);
+      if (!relation.landedAfterNewer || lateMs > relation.landedAfterNewer.lateMs) relation.landedAfterNewer = { id: request.id, lateMs };
+    }
+    peers.push(request);
+    byEndpoint.set(endpoint, peers);
+  }
+  return out;
+}
+function longestChain(requests, relations) {
+  const byId = new Map(requests.map((request) => [request.id, request]));
+  const depth = /* @__PURE__ */ new Map();
+  const chainOf = (id, seen) => {
+    const cached = depth.get(id);
+    if (cached) return cached;
+    const parent = relations.get(id)?.chainedAfter?.id;
+    const chain = parent !== void 0 && byId.has(parent) && !seen.has(parent) ? [...chainOf(parent, new Set(seen).add(id)), id] : [id];
+    depth.set(id, chain);
+    return chain;
+  };
+  let best = [];
+  for (const request of requests) {
+    const chain = chainOf(request.id, /* @__PURE__ */ new Set([request.id]));
+    if (chain.length > best.length) best = chain;
+  }
+  if (best.length < 2) return null;
+  const first = byId.get(best[0]);
+  const last = byId.get(best[best.length - 1]);
+  return { ids: best, ms: round3(last.endTime - first.startTime) };
+}
+
 // src/avalanche/screen-stability.ts
 var GRID_COLUMNS = 48;
 function grid(frames) {
@@ -484,12 +639,16 @@ for (let index = 0; index < DIGITS.length; index += 1) {
   VALUE_OF[DIGITS.charCodeAt(index)] = index;
 }
 
+// src/chippy-bridge/page-yield.ts
+var sliceStart = Number.NEGATIVE_INFINITY;
+
 // src/chippy-bridge/component-occurrence.ts
 var IDENTIFIER = "[A-Za-z_$][\\w$]*";
-var OWN_FUNCTION_NAME = new RegExp(`^(?:async\\s*)?function\\s*\\*?\\s*(${IDENTIFIER})\\s*\\(`);
+var FUNCTION_KEYWORD = "function(?:\\s*\\*\\s*|\\s+)";
+var OWN_FUNCTION_NAME = new RegExp(`^(?:async\\s*)?${FUNCTION_KEYWORD}(${IDENTIFIER})\\s*\\(`);
 var OWN_CLASS_NAME = new RegExp(`^class\\s+(${IDENTIFIER})(?=[\\s{])`);
 var AUTHORED_OWN_NAME = new RegExp(
-  `^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:function\\s*\\*?\\s*|class\\s+)(${IDENTIFIER})`
+  `^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:${FUNCTION_KEYWORD}|class\\s+)(${IDENTIFIER})`
 );
 var CALLEE = `(?:\\(\\s*0\\s*,\\s*${IDENTIFIER}(?:\\.${IDENTIFIER})*\\s*\\)|${IDENTIFIER}(?:\\.${IDENTIFIER})*)`;
 var GENERATED_BINDING = new RegExp(`(${IDENTIFIER})\\s*[=:]\\s*(?:${CALLEE}\\s*\\(\\s*)*$`);
@@ -546,11 +705,11 @@ function inputDetail(event) {
 function inputLabel(i) {
   return i.action + (i.detail ? " " + i.detail : "") + (i.target ? " " + i.target : "");
 }
-var round3 = (n) => Math.round(n);
+var round4 = (n) => Math.round(n);
 function requestLabel(url) {
   try {
     const parsed = new URL(url, "http://local.invalid");
-    const op = parsed.searchParams.get("operation") || parsed.searchParams.get("operationName") || parsed.searchParams.get("opName");
+    const op = operationName(parsed);
     if (op) return op;
     const segments = parsed.pathname.split("/").filter((s) => s && !/^[0-9a-f]{16,}$/i.test(s) && !/^\d+$/.test(s));
     const tail = segments.slice(-2).join("/") || parsed.pathname;
@@ -611,7 +770,7 @@ function buildTimeline(report, options = {}) {
   const windowEnd = startOf(windowIds[windowIds.length - 1]);
   const originInput = inputs.find((input2) => input2.t <= windowStart && windowStart - input2.t <= 5e3);
   const origin = originInput ? originInput.t : windowStart;
-  const rel = (t) => round3(t - origin);
+  const rel = (t) => round4(t - origin);
   const input = inputs.filter((i) => i.t >= origin && i.t <= windowEnd).map((i) => ({ ...i, t: rel(i.t) }));
   let exclude = null;
   try {
@@ -626,7 +785,7 @@ function buildTimeline(report, options = {}) {
     label: requestLabel(r.url),
     start: rel(r.startTime),
     end: rel(r.endTime),
-    durationMs: round3(r.duration),
+    durationMs: round4(r.duration),
     initiatorType: r.initiatorType,
     cached: !!r.cached
   });
@@ -841,13 +1000,16 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts3, rel, max
     let label = e.name;
     let value = null;
     let chippy = false;
+    let duringChippy = null;
     if (e.entryType === "long-animation-frame" || e.entryType === "longtask") {
       kind = "frame";
-      value = e.entryType === "longtask" ? round3(Math.max(0, e.duration - 50)) : e.blockingDuration ?? null;
+      value = e.entryType === "longtask" ? round4(Math.max(0, e.duration - 50)) : e.blockingDuration ?? null;
       const script = e.scripts?.[0];
       label = script ? [script.invoker, script.sourceFunctionName, script.sourceURL?.split("/").pop()].filter(Boolean).join(" ") : "";
-      chippy = isOwnFrame(e, ownWork);
-      if (chippy) label = "Chippy";
+      const owner = classifyFrame(e, ownWork);
+      chippy = owner.own;
+      if (owner.own) label = "Chippy";
+      else duringChippy = owner.span;
     } else if (e.entryType === "measure" && e.duration >= 1) kind = "measure";
     else if (e.entryType === "measure" || e.entryType === "mark") {
       if (marks >= maxMarks) {
@@ -877,10 +1039,11 @@ function perfLaneOf(entries, ownWork, origin, windowEnd, commitStarts3, rel, max
       label: label.trim(),
       start: rel(e.startTime),
       end: rel(end),
-      durationMs: round3(e.duration || 0),
+      durationMs: round4(e.duration || 0),
       value,
       commits: commitStarts3.filter((c) => c.start >= e.startTime && c.start <= end).map((c) => c.id),
-      ...chippy && { chippy: true }
+      ...chippy && { chippy: true },
+      ...duringChippy && { duringChippy }
     });
   }
   return { lane, omittedMarks };
@@ -993,6 +1156,11 @@ function renderText(result) {
   }
   if (ownFrames.length) {
     header.push(`Chippy's own long frames, left out of the totals: ${ownFrames.length}, ${Math.round(ownFrames.reduce((sum, p2) => sum + (p2.value ?? 0), 0))}ms blocking.`);
+  }
+  const duringOwn = frames.filter((p2) => p2.duringChippy);
+  if (duringOwn.length) {
+    const commands = [...new Set(duringOwn.map((p2) => p2.duringChippy))].join(", ");
+    header.push(`Page long frames during a Chippy command, kept in the totals: ${duringOwn.length} (${commands}).`);
   }
   const cs = result.console;
   if (cs && cs.errors + cs.warnings > 0) {
@@ -1181,90 +1349,6 @@ function componentNamesIn(value, renames) {
   if (!Array.isArray(renames) || renames.length === 0) return [];
   const tokens = nameTokensIn(value);
   return renames.filter((rename) => isRename(rename) && tokens.has(rename.name));
-}
-
-// src/avalanche/request-relations.ts
-var DIRECT_CHAIN_GAP_MS = 15;
-var OPERATION_PARAMS = ["operation", "operationName", "opName"];
-var round4 = (value) => Math.round(value * 10) / 10;
-function endpointKey(url) {
-  try {
-    const parsed = new URL(url, "http://local.invalid");
-    const op = OPERATION_PARAMS.map((name) => parsed.searchParams.get(name)).find(Boolean);
-    return parsed.origin + parsed.pathname + (op ? "?op=" + op : "");
-  } catch (_) {
-    return url.split("?")[0];
-  }
-}
-function relateRequests(requests) {
-  const byStart = requests.slice().sort((a, b) => a.startTime - b.startTime || a.id - b.id);
-  const out = /* @__PURE__ */ new Map();
-  const lastByUrl = /* @__PURE__ */ new Map();
-  const byEndpoint = /* @__PURE__ */ new Map();
-  const landedBeforeCommit = /* @__PURE__ */ new Map();
-  for (const request of byStart) {
-    if (request.landedBefore) {
-      const prior = landedBeforeCommit.get(request.landedBefore.commitId);
-      if (!prior || request.endTime > prior.endTime) landedBeforeCommit.set(request.landedBefore.commitId, request);
-    }
-  }
-  for (const request of byStart) {
-    const urlKey = request.initiatorType + " " + request.url;
-    const previous = lastByUrl.get(urlKey);
-    lastByUrl.set(urlKey, request);
-    let chainedAfter = null;
-    const viaCommit = request.startedAfter?.commitId;
-    const landed = viaCommit === void 0 ? void 0 : landedBeforeCommit.get(viaCommit);
-    if (viaCommit !== void 0 && landed && landed.id !== request.id && landed.endTime <= request.startTime) {
-      chainedAfter = { id: landed.id, viaCommit, gapMs: round4(request.startTime - landed.endTime) };
-    } else {
-      const commitEnd = request.startedAfter ? request.startTime - request.startedAfter.gapMs : -Infinity;
-      let best = null;
-      for (const other of byStart) {
-        if (other.startTime >= request.startTime) break;
-        const gap = request.startTime - other.endTime;
-        if (gap >= 0 && gap <= DIRECT_CHAIN_GAP_MS && other.endTime >= commitEnd && (!best || other.endTime > best.endTime)) best = other;
-      }
-      if (best) chainedAfter = { id: best.id, viaCommit: null, gapMs: round4(request.startTime - best.endTime) };
-    }
-    out.set(request.id, {
-      repeatOf: previous ? { id: previous.id, gapMs: round4(request.startTime - previous.startTime) } : null,
-      landedAfterNewer: null,
-      chainedAfter
-    });
-    const endpoint = endpointKey(request.url) + " " + request.initiatorType;
-    const peers = byEndpoint.get(endpoint) ?? [];
-    for (const older of peers) {
-      if (older.endTime <= request.endTime || older.startTime >= request.startTime) continue;
-      const relation = out.get(older.id);
-      const lateMs = round4(older.endTime - request.endTime);
-      if (!relation.landedAfterNewer || lateMs > relation.landedAfterNewer.lateMs) relation.landedAfterNewer = { id: request.id, lateMs };
-    }
-    peers.push(request);
-    byEndpoint.set(endpoint, peers);
-  }
-  return out;
-}
-function longestChain(requests, relations) {
-  const byId = new Map(requests.map((request) => [request.id, request]));
-  const depth = /* @__PURE__ */ new Map();
-  const chainOf = (id, seen) => {
-    const cached = depth.get(id);
-    if (cached) return cached;
-    const parent = relations.get(id)?.chainedAfter?.id;
-    const chain = parent !== void 0 && byId.has(parent) && !seen.has(parent) ? [...chainOf(parent, new Set(seen).add(id)), id] : [id];
-    depth.set(id, chain);
-    return chain;
-  };
-  let best = [];
-  for (const request of requests) {
-    const chain = chainOf(request.id, /* @__PURE__ */ new Set([request.id]));
-    if (chain.length > best.length) best = chain;
-  }
-  if (best.length < 2) return null;
-  const first = byId.get(best[0]);
-  const last = byId.get(best[best.length - 1]);
-  return { ids: best, ms: round4(last.endTime - first.startTime) };
 }
 
 // src/avalanche/network-signals.ts
@@ -1929,6 +2013,7 @@ var WHOLE_CAPTURE_ACTIONS = /* @__PURE__ */ new Set(["export", "export-last"]);
 var PER_COMMIT_KEYS = [
   "commitStats",
   "suspenseByCommit",
+  "unmountsByCommit",
   "sourcesByCommit",
   "interactionsByCommit",
   "renderedByCommit",
@@ -2656,7 +2741,8 @@ A/B (an arm is a directory of samples, or comma-separated sample files):
 
 commit-list sort keys: collateral sources restarts performedWork effects memos
   callbacks contextUpdates unmountedComponents unmountedSubtrees ticks network
-commit-peek include values: stats,sources,timing,metrics,hooks,actions,rendered,network,dom,perf
+commit-peek include values: stats,sources,timing,metrics,hooks,unmounts,actions,rendered,
+  network,dom,perf,console
 perf types: mark measure long-animation-frame layout-shift event
   largest-contentful-paint paint navigation longtask
 `;
