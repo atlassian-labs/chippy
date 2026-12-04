@@ -232,6 +232,11 @@ must stay compatible with the extension version in the store.
 
 ### Fixed
 
+- A long frame Chippy caused is named by the busy span that covers most of it
+  (perf entry `chippy`). Previously it took the first busy span recorded, which
+  for a slow read could be the short `result` span of the send inside it
+  rather than `eval-avalanche`.
+
 - Production name recovery no longer blocks the page while it runs, and takes
   a fifth of the time. It searched every loaded script once per component
   type, and its waits on cached scripts never left the task, so naming a large

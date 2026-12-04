@@ -46,6 +46,20 @@ describe('own work', () => {
     expect(classifyFrame({ startTime: 1000, duration: 427, scripts: [wrapper] }, own.slice(0, 1))).toEqual({ own: false, span: 'eval-avalanche' });
   });
 
+  it('names a Chippy frame by the busy span that covers the most of it, not the first recorded', () => {
+    // The bridge's send() records its `result` span before the read's busy span
+    // that wraps it ends, so the inner span comes first in the ring.
+    const wrapper = { duration: 320, startTime: 1000, invoker: 'WebSocket.onmessage' };
+    const result = { start: 1305, end: 1315, label: 'result', busy: true as const };
+    const read = { start: 1000, end: 1316, label: 'eval-avalanche', busy: true as const };
+    const frame = { startTime: 998, duration: 330, scripts: [wrapper] };
+    expect(classifyFrame(frame, [result, read])).toEqual({ own: true, span: 'eval-avalanche' });
+    expect(classifyFrame(frame, [read, result])).toEqual({ own: true, span: 'eval-avalanche' });
+    // Equal cover: the outer span of a nested pair, which starts first.
+    const inner = { start: 1000, end: 1316, label: 'result', busy: true as const };
+    expect(classifyFrame({ ...frame, startTime: 1000 }, [inner, { ...read, start: 990 }])).toEqual({ own: true, span: 'eval-avalanche' });
+  });
+
   it("counts an unattributed frame inside a read as Chippy's, and names the read", () => {
     expect(classifyFrame({ startTime: 2000, duration: 317, scripts: [] }, [{ start: 1990, end: 2400, label: 'eval-avalanche' }]))
       .toEqual({ own: true, span: 'eval-avalanche' });
