@@ -3,6 +3,7 @@
  *
  *   repeatOf          an earlier request with the same URL and initiator: a
  *                     duplicate fetch or a refetch of data already loaded.
+ *                     Cache hits are neither repeats nor the request repeated.
  *   landedAfterNewer  a request to the same endpoint that started later but
  *                     finished first: the older response arrives last and can
  *                     overwrite newer results unless the caller discards it.
@@ -28,13 +29,25 @@ export interface RequestRelations {
 }
 
 const OPERATION_PARAMS = ['operation', 'operationName', 'opName'];
+// `q` is a common search parameter, so it names an operation only on a GraphQL
+// path and only when it reads as an identifier.
+const GRAPHQL_PATH = /graphql/i;
+const OPERATION_NAME = /^[A-Za-z_][\w]*$/;
 const round = (value: number): number => Math.round(value * 10) / 10;
+
+/** The GraphQL operation name in a parsed URL's query, or null. */
+export function operationName(parsed: URL): string | null {
+  const named = OPERATION_PARAMS.map((name) => parsed.searchParams.get(name)).find(Boolean);
+  if (named) return named;
+  const q = parsed.searchParams.get('q');
+  return q && GRAPHQL_PATH.test(parsed.pathname) && OPERATION_NAME.test(q) ? q : null;
+}
 
 /** The URL without its query, except a GraphQL operation name. */
 export function endpointKey(url: string): string {
   try {
     const parsed = new URL(url, 'http://local.invalid');
-    const op = OPERATION_PARAMS.map((name) => parsed.searchParams.get(name)).find(Boolean);
+    const op = operationName(parsed);
     return parsed.origin + parsed.pathname + (op ? '?op=' + op : '');
   } catch (_) {
     return url.split('?')[0];
@@ -55,9 +68,10 @@ export function relateRequests(requests: LinkedRequest[]): Map<number, RequestRe
   }
 
   for (const request of byStart) {
+    // A cache hit cost no transfer: it neither repeats a request nor is one repeated.
     const urlKey = request.initiatorType + ' ' + request.url;
-    const previous = lastByUrl.get(urlKey);
-    lastByUrl.set(urlKey, request);
+    const previous = request.cached === true ? undefined : lastByUrl.get(urlKey);
+    if (request.cached !== true) lastByUrl.set(urlKey, request);
 
     let chainedAfter: RequestRelations['chainedAfter'] = null;
     const viaCommit = request.startedAfter?.commitId;

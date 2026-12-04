@@ -196,6 +196,8 @@ describe('buildTimeline', () => {
 
   it('labels requests by GraphQL operation, else by path', () => {
     expect(requestLabel('https://x.test/gql?operationName=Foo')).toBe('Foo');
+    expect(requestLabel('https://x.test/graphql?q=ProjectList')).toBe('ProjectList');
+    expect(requestLabel('https://x.test/api/search?q=Foo')).toBe('x.test …/api/search');
     expect(requestLabel('https://x.test/api/v2/items/123')).toBe('x.test …/v2/items');
   });
 
@@ -280,6 +282,18 @@ describe('perf lane', () => {
     ]);
     expect(result.text).toContain('Long frames (no paint inside): 1, 80ms blocking;');
     expect(result.text).toContain("Chippy's own long frames, left out of the totals: 1, 150ms blocking.");
+  });
+
+  it('marks page long frames that ran during a Chippy command and lists the commands', () => {
+    const perfEntries = [
+      { id: 1, entryType: 'long-animation-frame', name: 'long-animation-frame', startTime: 1090, duration: 130, blockingDuration: 80, scripts: [] },
+    ];
+    const ownWork = [{ start: 1080, end: 1300, label: 'page-click' }];
+    const result = buildTimeline({ ...report, perfEntries, ownWork } as never);
+    if ('error' in result) throw new Error(result.error);
+    expect(result.lanes.perf[0]).toMatchObject({ id: 1, duringChippy: 'page-click' });
+    expect(result.lanes.perf[0].chippy).toBeUndefined();
+    expect(result.text).toContain('Page long frames during a Chippy command, kept in the totals: 1 (page-click).');
   });
 
   it('draws a measure that started before the origin from the origin, and says so', () => {

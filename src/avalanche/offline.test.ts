@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { evalAvalanche } from '../chippy-bridge/avalanche-commands';
 import { createAvalancheDetector } from './detector';
-import { PerformedWork, Update, type Fiber } from './internals';
+import { ChildDeletion, PerformedWork, Update, type Fiber } from './internals';
 import { analyzeSavedReport, keepLastCommits, unwrapSavedReport } from './offline';
 import { registerAvalancheHooks, resetAvalancheHooks, summarizeHookResults } from './avalanche-hooks';
 
@@ -92,6 +92,31 @@ describe('offline Avalanche analysis', () => {
     const { available: _b, ...livePeek } = evalAvalanche({ action: 'commit-peek', commitId: 2, include: ['dom'] }, api, null) as any;
     expect(livePeek.payload.dom).toHaveLength(1);
     expect(analyzeSavedReport(report, 'commit-peek', { _: ['2', 'dom'] })).toEqual(livePeek);
+  });
+
+  it('keeps unmount samples in the export for offline commit-peek', () => {
+    runtime.__REACT_DEVTOOLS_GLOBAL_HOOK__ = { onCommitFiberRoot() {} };
+    detector = createAvalancheDetector({ detectionMode: 'full' });
+    detector.install();
+    const removed = {
+      tag: 0, type: function RemovedPanel() {}, flags: 0, subtreeFlags: 0, child: null, sibling: null, return: null,
+      memoizedState: null, memoizedProps: {}, alternate: null, deletions: null,
+    } as unknown as Fiber;
+    const root = {
+      tag: 0, type: function Shell() {}, flags: PerformedWork | ChildDeletion, subtreeFlags: 0, child: null, sibling: null,
+      return: null, memoizedState: null, memoizedProps: {}, alternate: null, deletions: [removed],
+    } as unknown as Fiber;
+    runtime.__REACT_DEVTOOLS_GLOBAL_HOOK__.onCommitFiberRoot(1, { current: root });
+    runtime.__REACT_DEVTOOLS_GLOBAL_HOOK__.onCommitFiberRoot(1, { current: { ...root, flags: PerformedWork, deletions: null } });
+    const api = { report: () => detector!.report() as any };
+    const { available: _a, ...livePeek } = evalAvalanche({ action: 'commit-peek', commitId: 1, include: ['unmounts'] }, api, null) as any;
+    expect(livePeek.payload.unmounts.map((sample: { name: string }) => sample.name)).toContain('RemovedPanel');
+
+    const saved = JSON.parse(JSON.stringify(evalAvalanche({ action: 'export' }, api, null).payload));
+    expect(saved.unmountsByCommit[1]).toBeDefined();
+    const report = unwrapSavedReport(saved)!;
+    expect(analyzeSavedReport(report, 'commit-peek', { _: ['1', 'unmounts'] })).toEqual(livePeek);
+    expect(keepLastCommits(report, 1).unmountsByCommit).toEqual({});
   });
 
   it('lists network requests from a saved export like the live page', () => {

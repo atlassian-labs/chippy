@@ -60,7 +60,7 @@ import {
   registerContextProvider,
 } from './layout-lab/marker-context';
 import { enableDefaultPlugins, enablePlugins, listPlugins, registerPlugin, selectPlugins } from './plugins';
-import { type PackLoadResult, type PackStatus, listPacks, registerPack, registerPacks, unregisterPack } from './plugins/pack';
+import { CHIPPY_VERSION, type PackLoadResult, type PackStatus, listPacks, registerPack, registerPacks, unregisterPack } from './plugins/pack';
 import {
   PROBE_INTENTS,
   normalizeProbeAnnotation,
@@ -223,6 +223,9 @@ const __auto = !!startupConfig?.avalanche?.autoStart;
 let detector: ReturnType<typeof createAvalancheDetector> | null = null;
 let installed = false;
 
+/** A pack as `status()` reports it: everything in `listPacks()` but the boundary kinds. */
+type StatusPack = Omit<PackStatus, 'kinds'>;
+
 type AvalancheApi = {
   install: (options?: Parameters<typeof createAvalancheDetector>[0]) => { ok: true; detectionLevel: string } | { ok: false; error: string };
   uninstall: () => { ok: true };
@@ -239,6 +242,8 @@ type AvalancheApi = {
   _debugRawHookEvents: (componentName: string) => unknown;
   status: () => {
     installed: boolean;
+    /** The running Chippy version, which a pack's `minChippy` is compared with. */
+    chippyVersion: string;
     /** True after pause(): the capture holds only what came before `pausedAt`. */
     paused: boolean;
     /** performance.now() when the capture was paused, or null while it records. */
@@ -253,8 +258,8 @@ type AvalancheApi = {
     networkRequests: number;
     /** `renderedByCommit` budget and what it dropped; null when not installed. */
     renderedEvidence: RenderedEvidenceStatus | null;
-    /** Loaded packs and how to read their data. */
-    packs: Array<{ id: string; label: string; instructions: string | null; extensions: PackStatus['extensions']; compileErrors: string[]; initErrors: string[] }>;
+    /** Registered packs, including the ones `matches` skipped, and how to read their data. */
+    packs: StatusPack[];
     /** Pack extension results keyed by report key, without per-commit steps; null when none ran. */
     hooks: Record<string, AvalancheHookSummary> | null;
   };
@@ -450,10 +455,10 @@ const api: AvalancheApi = {
       ? (detector as any).getMetricsAdapterId?.() ?? null
       : getCommitMetricsAdapter()?.id ?? null;
     // Pack instructions ride on status so an agent reads them before the data.
-    const packs = listPacks().map(({ id, label, instructions, extensions, compileErrors, initErrors }) => ({ id, label, instructions, extensions, compileErrors, initErrors }));
+    const packs: StatusPack[] = listPacks().map(({ kinds: _kinds, ...pack }) => pack);
     let hooks: Record<string, AvalancheHookSummary> | null = null;
     try { hooks = summarizeHookResults(detector?.hookResults()); } catch (_) {}
-    return { installed, paused, pausedAt, hasMetricsGlobal, commitCount, integrationMode, detectionMode, metricsAdapter, networkRequests, perfEntries, consoleEntries, renderedEvidence, packs, hooks };
+    return { installed, chippyVersion: CHIPPY_VERSION, paused, pausedAt, hasMetricsGlobal, commitCount, integrationMode, detectionMode, metricsAdapter, networkRequests, perfEntries, consoleEntries, renderedEvidence, packs, hooks };
   },
   registerCommitMetricsAdapter,
   enablePlugins,

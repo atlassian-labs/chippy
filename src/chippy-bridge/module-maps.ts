@@ -8,6 +8,7 @@
 
 import { inlineSourceMapOf, parseSourceMap, sourceMappingUrlOf, type SourceMap } from './source-map';
 import { markOwnRequest } from '../avalanche/own-requests';
+import { busyOwnWork } from '../avalanche/own-work';
 
 export type FetchModule = (url: string) => Promise<string | null>;
 
@@ -65,13 +66,13 @@ export function createModuleMapCache(fetchModule: FetchModule): ModuleMapCache {
     const inline = inlineSourceMapOf(annotation);
     if (inline !== null) {
       stats.maps += 1;
-      return { code, maps: parseSourceMap(inline), sourceBaseUrl: url };
+      return { code, maps: busyOwnWork('name-recovery', () => parseSourceMap(inline)), sourceBaseUrl: url };
     }
     const mapUrl = parseUrl(annotation, url)?.href ?? null;
     const text = mapUrl === null ? null : await fetchModule(mapUrl);
     if (text === null || mapUrl === null) return { code, maps: [], sourceBaseUrl: url };
     stats.maps += 1;
-    return { code, maps: parseSourceMap(text), sourceBaseUrl: mapUrl };
+    return { code, maps: busyOwnWork('name-recovery', () => parseSourceMap(text)), sourceBaseUrl: mapUrl };
   }
 
   function codeOf(url: string): Promise<string | null> {

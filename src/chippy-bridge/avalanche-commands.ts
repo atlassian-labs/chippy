@@ -11,6 +11,7 @@
 
 import { hookStepsAt } from '../avalanche/avalanche-hooks';
 import { warmComponentTypes, type NameRecoveryStats } from './component-origin';
+import { busyOwnWork } from '../avalanche/own-work';
 import { componentNamesIn, nameTokensIn } from './component-name-tokens';
 import type { ComponentRename } from '../avalanche/rendered-names';
 import { networkByCommit, networkView, type CommitNetwork } from '../avalanche/network-signals';
@@ -410,7 +411,7 @@ function runAvalanche(
           out.consoleTotal = logged.total;
         }
         if (include.includes('unmounts')) {
-          // Live identity samples live on the raw report (not in DTO/export).
+          // The live report and a saved export both carry `unmountsByCommit`.
           const raw = (r.raw || {}) as { unmountsByCommit?: Record<number | string, unknown> };
           const samples = (raw.unmountsByCommit?.[commitId] || raw.unmountsByCommit?.[String(commitId)] || null) as
             | Array<{ name: string; key: string | null; depth: number | null; count: number; source?: { fileName?: string; lineNumber?: number; columnNumber?: number } | null }>
@@ -682,6 +683,7 @@ export async function evalAvalancheWithNames(
   if (types.length === 0) return first;
   const stats = await warmComponentTypes(types, budgetMs);
   if (!stats) return first;
-  const again = stats.named > 0 ? evalAvalanche(command, api, mod) : first;
+  // The rerun runs after the awaits above, outside the command's handler.
+  const again = stats.named > 0 ? busyOwnWork('eval-avalanche', () => evalAvalanche(command, api, mod)) : first;
   return { ...again, nameRecovery: stats };
 }

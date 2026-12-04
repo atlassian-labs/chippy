@@ -28,6 +28,19 @@ must stay compatible with the extension version in the store.
 
 ### Added
 
+- Packs can be scoped to pages with `matches: [{ origin?, path? }]`, where
+  `origin` is exact and `path` is a regular expression tested against the
+  page's path. A pack whose `matches` do not fit is not initialized and is
+  listed in `status().packs` with `skipped: "url"`. The scope is checked when
+  the pack registers, not on single-page-app route changes.
+- Packs load on older Chippy versions. A key Chippy does not read is left out
+  and listed in `status().packs[].skippedKeys`, with a line in `warnings`; a
+  malformed value of a known key still rejects the pack. Optional
+  `schemaVersion` and `minChippy` say which format and Chippy version a pack
+  expects; a pack whose `minChippy` is newer than the running Chippy still
+  loads and reports `needsNewerChippy: true`. `status().chippyVersion` reports
+  the running version.
+
 - `avalanche-timeline` reports `perceived.firstResponse` and
   `perceived.idleGaps`: stretches after the action with no request, long
   frame, or render, and what ended each. They measure debounce and timer
@@ -113,6 +126,25 @@ must stay compatible with the extension version in the store.
   them in `chippyFrames`. Chrome omits extension scripts from long frame
   attribution, so the bridge records when each command ran (report `ownWork`).
   Extension 0.5.2.
+
+- Long frames caused by Chippy's own reads are now detected when the page
+  wraps `WebSocket` listeners, and when the frame lists no scripts at all.
+  Previously a page wrapper took the attribution for Chippy's handler, and
+  serializing a result, or a read that ran after the handler returned, fell
+  outside the command's span, so those frames were counted as the page's.
+  Reads also dropped `ownWork` when they serialized the report, so live
+  `perf`, `summary`, and `timeline` reads and exports never saw Chippy's spans
+  at all; reports now carry them. The bridge now marks each synchronous
+  stretch of its own work as busy (the handler, the read, serialization, a
+  snapshot, and production name recovery's source map parsing, naming pass,
+  and second read), and a command's span ends only once its result is sent.
+  Commands that act on the page (`page-click`, `fiber-invoke`,
+  `fiber-schedule-update`, `eval-script`, `reload`, `storybook-force-remount`)
+  never make a frame Chippy's. `chippyFrames` adds `overlapping`, the page's
+  frames that ran during a Chippy command, and `spans`, how many spans of
+  Chippy's work were recorded; perf entries add `chippy` or `duringChippy`,
+  long frame scripts add `startTime`, and the timeline header lists the
+  commands page frames ran during. Extension 0.5.2.
 
 - `fiber-invoke` passes a synthetic event to handlers that read one. An
   argument written as `{"$event": "click"}` (extra fields such as `"key"`
@@ -212,6 +244,43 @@ must stay compatible with the extension version in the store.
   loaded Chippy.
 
 ### Fixed
+
+- A long frame Chippy caused is named by the busy span that covers most of it
+  (perf entry `chippy`). Previously it took the first busy span recorded, which
+  for a slow read could be the short `result` span of the send inside it
+  rather than `eval-avalanche`.
+  
+- Avalanche counts only what a deletion removes. When one child left while its
+  siblings stayed mounted, the unmount walk followed the deleted fiber's
+  sibling link into the live siblings after it, so `unmountedComponents`,
+  `unmountedSubtrees`, and the `unmounts` samples counted mounted components
+  as unmounted. The walk now follows sibling links only below each deletion
+  root.
+- Production name recovery no longer names a component after a keyword. A
+  coarse source map mapping that landed on `export function X`, on a `return`,
+  or on the `null` of a ternary read `export`, `return` or `null` as the name;
+  it now reads `X`, or leaves the component unnamed.
+- `avalanche-save` exports keep unmount samples (`unmountsByCommit`), so
+  `avalanche-offline <path> commit-peek <id> unmounts` returns them instead of
+  an empty list.
+- `avalanche-network` no longer counts cache hits as repeats: a request served
+  from cache is neither a repeat nor the request repeated, in `repeatOf`,
+  `repeats`, or `mostRepeated`.
+- A GraphQL operation sent as `?q=<Name>` on a `graphql` path now labels the
+  request in `avalanche-timeline` and keys it for `landedAfterNewer`, like
+  `operationName`.
+
+- Production name recovery no longer blocks the page while it runs, and takes
+  a fifth of the time. It searched every loaded script once per component
+  type, and its waits on cached scripts never left the task, so naming a large
+  capture ran as one long frame: 290 ms for 1,500 components over 11 MB of
+  scripts, 680 ms for 4,000 components over 23 MB (`bench/name-recovery.mjs`).
+  Recovery now indexes each script once by the text after every `function`,
+  `class` and `=>`, so a lookup reads the index rather than the script, and it
+  hands the main thread back to the page every 16 ms, behind the page's own
+  queued tasks. The same reads take 82 ms and 134 ms, with no long frames. The
+  work is marked as Chippy's own, and the page's script list is read once per
+  change rather than once per component. Extension 0.5.2.
 
 - `avalanche-timeline` draws a performance entry that started before the
   origin, such as a measure from navigation start, from the origin and says how
