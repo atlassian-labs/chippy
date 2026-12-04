@@ -232,6 +232,20 @@ must stay compatible with the extension version in the store.
 
 ### Fixed
 
+- Production name recovery no longer names a component after a keyword. A
+  coarse source map mapping that landed on `export function X`, on a `return`,
+  or on the `null` of a ternary read `export`, `return` or `null` as the name;
+  it now reads `X`, or leaves the component unnamed.
+- `avalanche-save` exports keep unmount samples (`unmountsByCommit`), so
+  `avalanche-offline <path> commit-peek <id> unmounts` returns them instead of
+  an empty list.
+- `avalanche-network` no longer counts cache hits as repeats: a request served
+  from cache is neither a repeat nor the request repeated, in `repeatOf`,
+  `repeats`, or `mostRepeated`.
+- A GraphQL operation sent as `?q=<Name>` on a `graphql` path now labels the
+  request in `avalanche-timeline` and keys it for `landedAfterNewer`, like
+  `operationName`.
+
 - Production name recovery no longer blocks the page while it runs, and takes
   a fifth of the time. It searched every loaded script once per component
   type, and its waits on cached scripts never left the task, so naming a large

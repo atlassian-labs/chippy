@@ -317,7 +317,8 @@ that is cancelled loses nothing.
   issues the same query and variables. When the close, reset or collapse
   unmounted the owner, `avalanche-commit-list <clientId> 15 unmountedSubtrees`
   finds the teardown commit, and `avalanche-commit-peek <clientId> N
-  stats,unmounts` (live only) names where teardown began
+  stats,unmounts` (or `avalanche-offline <path> commit-peek N unmounts` on a
+  saved capture) names where teardown began
   ([RM-1](patterns-render.md#rm-1-key-induced-remount)).
   A query-library cache hit makes no request, so its row is absent; `cached: true`
   means the browser's HTTP cache served it.
@@ -405,8 +406,8 @@ that is cancelled loses nothing.
   row; `screenByCommit` in an `avalanche-save` report has the detail, and has no
   entry for a commit that changed no box). Resource Timing has no method or
   body, so a row cannot prove a write. An operation name in the URL (a GraphQL
-  `operation`, `operationName` or `opName` parameter, or a path that names the
-  action) suggests which request is the write; confirm the method in source or
+  `operation`, `operationName` or `opName` parameter, a `q` parameter on a
+  `graphql` path, or a path that names the action) suggests which request is the write; confirm the method in source or
   the browser's network panel.
 - **What it protects:** a refetch makes the screen match the server, including
   fields the write changed as a side effect.

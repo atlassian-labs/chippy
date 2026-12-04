@@ -411,7 +411,7 @@ function runAvalanche(
           out.consoleTotal = logged.total;
         }
         if (include.includes('unmounts')) {
-          // Live identity samples live on the raw report (not in DTO/export).
+          // The live report and a saved export both carry `unmountsByCommit`.
           const raw = (r.raw || {}) as { unmountsByCommit?: Record<number | string, unknown> };
           const samples = (raw.unmountsByCommit?.[commitId] || raw.unmountsByCommit?.[String(commitId)] || null) as
             | Array<{ name: string; key: string | null; depth: number | null; count: number; source?: { fileName?: string; lineNumber?: number; columnNumber?: number } | null }>

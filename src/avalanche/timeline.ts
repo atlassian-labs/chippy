@@ -46,6 +46,7 @@ import type { NetworkRequest } from './network-capture';
 import { describeGapEnd, idleGaps, MIN_IDLE_GAP_MS, type BusySpan, type IdleGap } from './idle-gaps';
 import { classifyFrame, type OwnWorkSpan } from './own-work';
 import type { PerfEntry } from './perf-capture';
+import { operationName } from './request-relations';
 import type { ScreenChange } from './screen-changes';
 import { screenStability, settleMapSvg, type ScreenFrame, type ScreenStability } from './screen-stability';
 import { distinguishingLabels, type SuspenseLocation } from './suspense-location';
@@ -236,7 +237,7 @@ const round = (n: number) => Math.round(n);
 export function requestLabel(url: string): string {
   try {
     const parsed = new URL(url, 'http://local.invalid');
-    const op = parsed.searchParams.get('operation') || parsed.searchParams.get('operationName') || parsed.searchParams.get('opName');
+    const op = operationName(parsed);
     if (op) return op;
     const segments = parsed.pathname.split('/').filter((s) => s && !/^[0-9a-f]{16,}$/i.test(s) && !/^\d+$/.test(s));
     const tail = segments.slice(-2).join('/') || parsed.pathname;
