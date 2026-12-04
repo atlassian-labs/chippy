@@ -120,9 +120,29 @@ function coveredMs(spans: readonly OwnWorkSpan[], from: number, to: number): num
 }
 
 /**
+ * The span that covers the most of `[from, to]`. Spans nest (a read's busy span
+ * holds the `result` span of the send inside it, and the inner one is recorded
+ * first), so record order cannot name the span that caused a frame. On a tie,
+ * the earlier start wins: the outer span of a nested pair.
+ */
+function widest(spans: readonly OwnWorkSpan[], from: number, to: number): OwnWorkSpan {
+  let best = spans[0];
+  let bestMs = -1;
+  for (const span of spans) {
+    const ms = Math.min(to, span.end) - Math.max(from, span.start);
+    if (ms > bestMs || (ms === bestMs && span.start < best.start)) {
+      best = span;
+      bestMs = ms;
+    }
+  }
+  return best;
+}
+
+/**
  * Decides whether a long frame is Chippy's, in this order:
  * 1. Chippy's busy spans cover at least half of the frame: Chippy's, whichever
- *    script the browser named (a page wrapper that ran Chippy's handler).
+ *    script the browser named (a page wrapper that ran Chippy's handler). The
+ *    busy span that covers the most of the frame names it.
  * 2. The page's attributed scripts, less the time inside busy spans, cover at
  *    least half of it: the page's.
  * 3. It overlaps a stimulus command: the page's response to the stimulus.
@@ -138,7 +158,7 @@ export function classifyFrame(frame: FrameLike, own: readonly OwnWorkSpan[] | un
   // A page frame names the command it ran during: a stimulus first, then a command span over a busy stretch.
   const during = (near.find(isStimulusSpan) ?? near.find((span) => !span.busy) ?? near[0])?.label ?? null;
 
-  if (busy.length && coveredMs(busy, from, to) * 2 >= frame.duration) return { own: true, span: busy[0].label };
+  if (busy.length && coveredMs(busy, from, to) * 2 >= frame.duration) return { own: true, span: widest(busy, from, to).label };
 
   const scripts = frame.scripts ?? [];
   let pageScriptMs = 0;
