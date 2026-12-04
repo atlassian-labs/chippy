@@ -236,6 +236,13 @@ must stay compatible with the extension version in the store.
   (perf entry `chippy`). Previously it took the first busy span recorded, which
   for a slow read could be the short `result` span of the send inside it
   rather than `eval-avalanche`.
+  
+- Avalanche counts only what a deletion removes. When one child left while its
+  siblings stayed mounted, the unmount walk followed the deleted fiber's
+  sibling link into the live siblings after it, so `unmountedComponents`,
+  `unmountedSubtrees`, and the `unmounts` samples counted mounted components
+  as unmounted. The walk now follows sibling links only below each deletion
+  root.
 
 - Production name recovery no longer blocks the page while it runs, and takes
   a fifth of the time. It searched every loaded script once per component
