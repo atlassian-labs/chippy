@@ -40,7 +40,8 @@ A/B (an arm is a directory of samples, or comma-separated sample files):
 
 commit-list sort keys: collateral sources restarts performedWork effects memos
   callbacks contextUpdates unmountedComponents unmountedSubtrees ticks network
-commit-peek include values: stats,sources,timing,metrics,hooks,actions,rendered,network,dom,perf
+commit-peek include values: stats,sources,timing,metrics,hooks,unmounts,actions,rendered,
+  network,dom,perf,console
 perf types: mark measure long-animation-frame layout-shift event
   largest-contentful-paint paint navigation longtask
 `;

@@ -196,6 +196,8 @@ describe('buildTimeline', () => {
 
   it('labels requests by GraphQL operation, else by path', () => {
     expect(requestLabel('https://x.test/gql?operationName=Foo')).toBe('Foo');
+    expect(requestLabel('https://x.test/graphql?q=ProjectList')).toBe('ProjectList');
+    expect(requestLabel('https://x.test/api/search?q=Foo')).toBe('x.test …/api/search');
     expect(requestLabel('https://x.test/api/v2/items/123')).toBe('x.test …/v2/items');
   });
 
