@@ -4,6 +4,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { createServer } from 'node:net';
 import { createServer as httpServer, type Server } from 'node:http';
 import { mkdtempSync } from 'node:fs';
+import { version as packageVersion } from '../../package.json';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -83,6 +84,15 @@ it('lists all tools with typed input and accurately distinguishes connected brow
   const { tools } = await first.listTools();
   expect(tools.map(tool => tool.name)).toHaveLength(10);
   expect(tools.every(tool => tool.inputSchema.type === 'object')).toBe(true);
+  // Hosts show the title and read every parameter's description; argument-free tools reject stray input.
+  for (const tool of tools) {
+    expect(tool.title, tool.name).toBeTruthy();
+    expect(tool.annotations?.title, tool.name).toBe(tool.title);
+    const properties = Object.entries(tool.inputSchema.properties ?? {}) as Array<[string, any]>;
+    for (const [name, schema] of properties) expect(schema.description, `${tool.name}.${name}`).toBeTruthy();
+    if (!properties.length) expect(tool.inputSchema.additionalProperties, tool.name).toBe(false);
+  }
+  expect(first.getServerVersion()?.version).toBe(packageVersion);
   expect((await call(first, 'chippy_status')).data.browserConnected).toBe(true);
   expect((await call(first, 'chippy_snapshot', { clientId: 'mcp-client' })).data.snapshot.markers['1'].resolved.component.name).toBe('Counter');
   expect((await call(first, 'chippy_snapshot', { clientId: 'mcp-client', refresh: true })).result.isError).toBe(false);

@@ -242,6 +242,13 @@ must stay compatible with the extension version in the store.
 - The Chippy panel is 380 px wide, capped to the viewport, and its header no
   longer shows "via extension"; hover the connection state for the route that
   loaded Chippy.
+- MCP tools have a title, and each parameter has a description. Tool
+  descriptions are half as long; rules that apply to one parameter, such as
+  passing the annotation cursor, moved to that parameter's description. The
+  `chippy_avalanche` install options now name `detectionMode`, so agents no
+  longer pass an invalid `sources` key. `chippy_status` and `chippy_pages`
+  reject arguments, and the server reports the package version instead of
+  `0.1.0`.
 
 ### Fixed
 

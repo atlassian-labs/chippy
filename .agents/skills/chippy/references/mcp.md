@@ -133,7 +133,7 @@ Use captured ids for commit, hook, and action analysis. See the
 Indices are nonnegative integers; limits, counts, maxima, and window sizes are
 positive integers, except Avalanche's `window`, which permits zero. Fields apply
 to their selected view/action; for example, owner selection does not apply to the
-owner-chain list. These nine tools cover the main inspection, capture, and UI-intent
+owner-chain list. These ten tools cover the main inspection, capture, and UI-intent
 loop. The CLI remains available for recipes, snippets, reload/arm workflows,
 state comparisons, and other commands not exposed here. MCP does not change those
 contracts or modify agent-host lifecycle hooks.
