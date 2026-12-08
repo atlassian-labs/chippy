@@ -106,46 +106,77 @@ export function registerChippyTools(server: McpServer, helper: HelperConnection)
     const command = view === 'describe' ? 'describe-component' : view === 'explain' ? 'explain-component' : `inspect-fiber-${view}`;
     return helper.request(`${pagePath(clientId)}/eval-probe`, { command, ...args }, signal, args.timeoutMs + 2000);
   });
-  tool('chippy_avalanche', {
-    title: 'Capture React commits',
-    description: 'Capture and inspect React commits. Hot components and timing links do not prove a cause.',
+  // The three Avalanche tools share the helper's /avalanche route, which takes a flat body with an action.
+  const avalanche = ({ clientId, ...args }: any, signal: AbortSignal) =>
+    helper.request(`${pagePath(clientId)}/avalanche`, args, signal, args.timeoutMs + 2000);
+  const requireFields = (action: string, rules: Record<string, string[]>, args: Record<string, unknown>) => {
+    const missing = (rules[action] ?? []).filter(field => args[field] === undefined);
+    if (missing.length) throw new Error(`${missing.join(' and ')} required for ${action}`);
+  };
+  tool('chippy_avalanche_capture', {
+    title: 'Control commit capture',
+    description: 'Start, reset, or stop React commit capture. Returns the capture status and loaded packs.',
     schema: {
       clientId,
-      action: z.enum(['status', 'install', 'uninstall', 'clear', 'export', 'hot-sources', 'commit-list', 'commit-peek', 'debug-hook', 'describe-action', 'export-last', 'network', 'perf', 'console', 'timeline', 'dom-diff', 'summary']).describe(
-        'install starts capture, clear resets evidence, uninstall stops capture. summary, the first read of a capture: commit count, stat totals, interaction timeline, top commits by collateral with timing and sources, latest input, pack results. '
-        + 'network: requests with the commits around them. timeline: input, requests, Suspense fallbacks, commits, perf entries, and console errors on one clock, with a perceived-wait summary and Mermaid gantt. '
-        + 'perf: browser performance entries with the commits that started inside each. console: messages, uncaught errors, and rejections with the commit each followed. '
-        + 'dom-diff: DOM changes per commit (+ inserted, - removed, ~ updated, move, show/hide). status lists loaded packs.'),
+      action: z.enum(['status', 'install', 'clear', 'uninstall']).describe('install starts capture, clear resets evidence, uninstall stops capture'),
       options: z.object({
         detectionMode: z.enum(['stats', 'sources', 'amplifiers', 'full']).optional().describe('Capture detail'),
         historySize: positive.optional().describe('Commits to retain'),
         captureFibers: z.boolean().optional().describe('Keep fibers for later inspection'),
       }).strict().optional().describe('install options; defaults keep one commit, so for analysis pass detectionMode: sources, captureFibers: true, historySize: 1000'),
+      timeoutMs: timeout,
+    },
+  }, avalanche);
+  tool('chippy_avalanche_commits', {
+    title: 'Read captured commits', readOnly: true,
+    description: 'Read captured React commits. Returns a summary, hot sources, commit details, recorded hook calls, actions, or an export. Start with summary; hot components do not prove a cause.',
+    schema: {
+      clientId,
+      action: z.enum(['summary', 'hot-sources', 'commit-list', 'commit-peek', 'debug-hook', 'describe-action', 'export', 'export-last']).describe(
+        'summary: commit count, stat totals, interactions, top commits by collateral with timing and sources, pack results. '
+        + 'debug-hook reads recorded hook calls; export returns the whole capture'),
+      top: positive.optional().describe('Commits to list; summary default 5, commit-list default 20'),
+      maxItems: positive.optional().describe('summary: sources per commit (default 3); commit-peek: network items'),
       limit: positive.optional().describe('hot-sources: sources to list (default 20)'),
-      count: positive.optional().describe('export-last: commits to export (default 1)'),
-      top: positive.optional().describe('Cap on commits or entries; summary default 5, perf default 20 per type'),
-      by: id.optional().describe('Sort key: a commit stat for commit-list (default collateral); start, end, or duration for network'),
-      commitId: index.optional().describe('Captured commit id for commit-peek'),
+      by: id.optional().describe('commit-list sort key: a commit stat, sources, ticks, or network (default collateral)'),
+      commitId: index.optional().describe('Captured commit id; required for commit-peek'),
       include: z.array(id).optional().describe('commit-peek sections: stats, sources, timing, metrics, hooks (the default set), unmounts, actions, rendered, network, dom, perf, console'),
-      depth: index.optional().describe('Accepted for CLI parity; ignored'),
-      maxItems: positive.optional().describe('Items per commit: sources in summary (default 3), changes in dom-diff'),
       sourceId: id.optional().describe('Captured source id; required for debug-hook'),
       hookIndex: index.optional().describe('Hook index; required for debug-hook'),
-      window: index.optional().describe('network and commit-list: request-to-commit link window in ms (default 250); debug-hook: hooks on each side of hookIndex (default 3)'),
-      actionId: index.optional().describe('Captured action id for describe-action'),
-      match: id.optional().describe('Regex over entry names, messages, or DOM changes'),
-      initiators: z.array(id).optional().describe('Request initiator types to keep'),
-      types: z.array(id).optional().describe('perf entry types to keep'),
-      levels: z.array(z.enum(['error', 'warn', 'info', 'log', 'debug'])).optional().describe('console levels to keep'),
-      includeChippy: z.boolean().optional().describe("Include Chippy's own console messages"),
+      window: index.optional().describe('commit-list and commit-peek: request-to-commit link window in ms (default 250); debug-hook: hooks on each side of hookIndex (default 3)'),
+      actionId: index.optional().describe('Captured action id; required for describe-action'),
+      count: positive.optional().describe('export-last: commits to export (default 1)'),
+      timeoutMs: timeout,
+    },
+  }, (args, signal) => {
+    requireFields(args.action, { 'commit-peek': ['commitId'], 'debug-hook': ['sourceId', 'hookIndex'], 'describe-action': ['actionId'] }, args);
+    return avalanche(args, signal);
+  });
+  tool('chippy_avalanche_timeline', {
+    title: 'Read capture timeline', readOnly: true,
+    description: 'Read events around captured commits. Returns input, requests, perf entries, console messages, or DOM changes, each linked to commits. Timing links do not prove a cause.',
+    schema: {
+      clientId,
+      action: z.enum(['timeline', 'network', 'perf', 'console', 'dom-diff']).describe(
+        'timeline: everything on one clock with a perceived-wait summary and Mermaid gantt. network: requests with nearby commits. '
+        + 'perf: entries with the commits inside each. console: messages and errors with the commit each followed. dom-diff: DOM changes per commit'),
       fromCommit, toCommit,
+      top: positive.optional().describe('Cap on entries: requests in timeline and network, entries per type in perf (default 20), commits in dom-diff'),
+      match: id.optional().describe('network, perf, console, dom-diff: regex over URLs, names, messages, or changes'),
+      by: id.optional().describe('network sort key: start, end, or duration'),
+      window: index.optional().describe('network: request-to-commit link window in ms (default 250)'),
+      initiators: z.array(id).optional().describe('network: request initiator types to keep'),
+      types: z.array(id).optional().describe('perf: entry types to keep'),
+      levels: z.array(z.enum(['error', 'warn', 'info', 'log', 'debug'])).optional().describe('console: levels to keep'),
+      includeChippy: z.boolean().optional().describe("console: include Chippy's own messages"),
+      maxItems: positive.optional().describe('dom-diff: changes per commit'),
       minRequestMs: index.optional().describe('timeline: hide requests shorter than this many ms'),
       minIdleMs: index.optional().describe('timeline: shortest idle gap to report, in ms'),
       exclude: id.optional().describe('timeline: regex of request URLs to hide'),
       format: z.enum(['summary', 'map', 'full']).optional().describe('timeline detail: map adds settleMapSvg, full adds lanes'),
       timeoutMs: timeout,
     },
-  }, ({ clientId, ...args }, signal) => helper.request(`${pagePath(clientId)}/avalanche`, args, signal, args.timeoutMs + 2000));
+  }, avalanche);
   tool('chippy_interact', {
     title: 'Apply a stimulus',
     description: 'Apply one stimulus; name the exact target and stimulus first.',

@@ -100,40 +100,51 @@ and are also included as JSON text.
 | `chippy_probe` | `clientId`, `probeId`, `view`, optional `ownerIndex`, `prop`, `parentLevel`, `max`, `timeoutMs`. Views: `dom`, `parents`, `boundaries`, `owners`, `props`, `prop-value`, `hooks`, `hooks-summary`. `prop-value` requires `prop`. `owners` uses the existing live-owner route and cached-snapshot fallback. |
 | `chippy_find_fibers` | `clientId`, `filters`, optional `timeoutMs`. Filters: `name`, `file`, `prop`, `testid`, `text`, `grep`, `in`, `depth`, `max`. `grep` searches prop keys/values and hook state; `in: "props,state,debug"` adds `useDebugValue` labels, which replays the components that call it. Returns current fibers; refresh ids after commits or HMR. |
 | `chippy_inspect_fiber` | `clientId`, `fiberId`, `view`, optional `hookIndex`, `windowSize`, `max`, `timeoutMs`. Views: `props`, `owners`, `parents`, `boundaries`, `hooks`, `hooks-summary`, `structure`, `describe`, `explain`. `structure` requires `hookIndex`. Replay-capable views can execute component/hook bodies. `describe` and `explain` take only a `fiberId`; resolve a name with `chippy_find_fibers` or a probe with a `chippy_probe` view first. |
-| `chippy_avalanche` | `clientId`, `action`, optional fields described below. Uses the existing Avalanche command builder. |
+| `chippy_avalanche_capture` | `clientId`, `action`, optional `options`, `timeoutMs`. Actions: `status`, `install`, `clear`, `uninstall`. The only Avalanche tool that changes page state. |
+| `chippy_avalanche_commits` | `clientId`, `action`, optional fields described below. Actions: `summary`, `hot-sources`, `commit-list`, `commit-peek`, `debug-hook`, `describe-action`, `export`, `export-last`. Read-only. |
+| `chippy_avalanche_timeline` | `clientId`, `action`, optional fields described below. Actions: `timeline`, `network`, `perf`, `console`, `dom-diff`. Read-only. |
 | `chippy_interact` | `clientId`, `action`, `target`, optional `targetKind` (default `selector`; alternatives `probeId`, `fiberId`), `propName`, `args`, `ownerIndex`, `timeoutMs`. Actions: `click`, `prop-contract`, `invoke`, `schedule-update`. `targetKind` selects click resolution; other actions take a fiber id as `target`. `prop-contract` and `invoke` require `propName`; `invoke` forwards a JSON argument array. Name the stimulus before execution and prove callback contracts before invoking them. |
 | `chippy_wait_annotation` | `clientId`, optional `timeoutMs` (default 30000, maximum 60000), optional `after` cursor. Returns the oldest UI intent/comment after `after`, waits once, or returns normal `status: "timeout"`. Pass the previous result's `cursor` as `after` on each repeat so no annotation is missed. Repeat only while the user-requested loop remains active, and stop after two consecutive empty timeouts; cancellation closes the HTTP long poll. |
 | `chippy_ack_annotation` | `clientId`, `sequence`. Marks the event handled; the page clears those probes' intent and comment unless the user changed them since. |
 
-Avalanche actions: `status`, `install`, `uninstall`, `clear`, `export`,
-`export-last`, `hot-sources`, `commit-list`, `commit-peek`, `debug-hook`,
-`describe-action`, `network`, `perf`, `timeline`, `dom-diff`, `summary`. `install` starts capture; `clear` resets evidence;
-`uninstall` stops capture. Optional `options` contains `detectionMode`
-(`stats`, `sources`, `amplifiers`, `full`), `historySize`, and `captureFibers`.
-Without `options`, `install` uses the runtime defaults (`amplifiers`,
-`historySize: 1`, no fiber capture), not the CLI's settings; one retained commit
-is rarely enough for analysis. To match `avalanche-install`, pass
+All three Avalanche tools use the existing Avalanche command builder.
+`install` starts capture; `clear` resets evidence; `uninstall` stops capture.
+Optional `options` contains `detectionMode` (`stats`, `sources`, `amplifiers`,
+`full`), `historySize`, and `captureFibers`. Without `options`, `install` uses
+the runtime defaults (`amplifiers`, `historySize: 1`, no fiber capture), not the
+CLI's settings; one retained commit is rarely enough for analysis. To match
+`avalanche-install`, pass
 `options: { detectionMode: "sources", captureFibers: true, historySize: 1000 }`.
 For `avalanche-recapture <mode>`, call `install` with those options and the
 chosen `detectionMode`, then `clear`.
-Analysis fields are `limit`, `count`, `top`, `by`, `commitId`, `include` (array),
-`depth`, `maxItems`, `sourceId`, `hookIndex`, `window`, `actionId`, `match`,
-`initiators` (array), `types` (array), `fromCommit`, `toCommit`, and `timeoutMs`. For `network`, `commit-peek` with the
-`network` include, and `commit-list`, `window` is the request-to-commit link
+
+`chippy_avalanche_commits` fields are `top`, `maxItems`, `limit`, `by`,
+`commitId`, `include` (array), `sourceId`, `hookIndex`, `window`, `actionId`,
+`count`, and `timeoutMs`. `commit-peek` requires `commitId`, `debug-hook`
+requires `sourceId` and `hookIndex`, and `describe-action` requires `actionId`;
+the tool rejects the call before it reaches the page. For `summary`, `top` caps
+the commits listed by collateral (default 5) and `maxItems` the sources per
+commit (default 3). For `commit-list` and `commit-peek` with the `network`
+include, `window` is the request-to-commit link window in ms (default 250); for
+`debug-hook` it is the hooks shown on each side of `hookIndex` (default 3).
+
+`chippy_avalanche_timeline` fields are `fromCommit`, `toCommit`, `top`,
+`match`, `by`, `window`, `initiators` (array), `types` (array), `levels`
+(array), `includeChippy`, `maxItems`, `minRequestMs`, `minIdleMs`, `exclude`,
+`format`, and `timeoutMs`. For `network`, `window` is the request-to-commit link
 window in ms (default 250). For `dom-diff`, `fromCommit` and `toCommit` bound
 the commits, `match` filters the changes, `maxItems` caps changes per commit,
-and `top` caps commits. For `summary`, `top` caps the commits listed by
-collateral (default 5) and `maxItems` the sources per commit (default 3).
-For `perf`, `types` picks entry types, `top` caps entries per type (default 20),
-`match` filters entry names, and `fromCommit` and `toCommit` bound the commits.
-`depth` is accepted for CLI parity but is currently ignored by the live bridge.
+and `top` caps commits. For `perf`, `types` picks entry types, `top` caps
+entries per type (default 20), `match` filters entry names, and `fromCommit` and
+`toCommit` bound the commits. The CLI's `depth` field is not exposed; the live
+bridge ignores it.
 Use captured ids for commit, hook, and action analysis. See the
 [Avalanche reference](avalanche-detector.md) for result semantics.
 
 Indices are nonnegative integers; limits, counts, maxima, and window sizes are
 positive integers, except Avalanche's `window`, which permits zero. Fields apply
 to their selected view/action; for example, owner selection does not apply to the
-owner-chain list. These ten tools cover the main inspection, capture, and UI-intent
+owner-chain list. These twelve tools cover the main inspection, capture, and UI-intent
 loop. The CLI remains available for recipes, snippets, reload/arm workflows,
 state comparisons, and other commands not exposed here. MCP does not change those
 contracts or modify agent-host lifecycle hooks.
