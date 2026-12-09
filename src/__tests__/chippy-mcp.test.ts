@@ -4,6 +4,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { createServer } from 'node:net';
 import { createServer as httpServer, type Server } from 'node:http';
 import { mkdtempSync } from 'node:fs';
+import { version as packageVersion } from '../../package.json';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -81,8 +82,17 @@ afterAll(async () => {
 
 it('lists all tools with typed input and accurately distinguishes connected browser state', async () => {
   const { tools } = await first.listTools();
-  expect(tools.map(tool => tool.name)).toHaveLength(10);
+  expect(tools.map(tool => tool.name)).toHaveLength(12);
   expect(tools.every(tool => tool.inputSchema.type === 'object')).toBe(true);
+  // Hosts show the title and read every parameter's description; argument-free tools reject stray input.
+  for (const tool of tools) {
+    expect(tool.title, tool.name).toBeTruthy();
+    expect(tool.annotations?.title, tool.name).toBe(tool.title);
+    const properties = Object.entries(tool.inputSchema.properties ?? {}) as Array<[string, any]>;
+    for (const [name, schema] of properties) expect(schema.description, `${tool.name}.${name}`).toBeTruthy();
+    if (!properties.length) expect(tool.inputSchema.additionalProperties, tool.name).toBe(false);
+  }
+  expect(first.getServerVersion()?.version).toBe(packageVersion);
   expect((await call(first, 'chippy_status')).data.browserConnected).toBe(true);
   expect((await call(first, 'chippy_snapshot', { clientId: 'mcp-client' })).data.snapshot.markers['1'].resolved.component.name).toBe('Counter');
   expect((await call(first, 'chippy_snapshot', { clientId: 'mcp-client', refresh: true })).result.isError).toBe(false);
@@ -105,11 +115,32 @@ it('forwards every probe and fiber view through real MCP, HTTP, and the page Web
 });
 
 it('preserves profiling options and all analysis selectors through the existing command builder', async () => {
-  for (const action of ['status', 'install', 'uninstall', 'clear', 'export', 'hot-sources', 'commit-list', 'commit-peek', 'debug-hook', 'describe-action', 'export-last']) {
-    const fields = { action, options: { detectionMode: 'full', historySize: 50, captureFibers: false }, limit: 6, count: 8, top: 9, by: 'sources', commitId: 3, include: ['sources'], depth: 2, maxItems: 15, sourceId: 'Counter#1', hookIndex: 0, window: 4, actionId: 2 };
-    expect((await call(first, 'chippy_avalanche', { clientId: 'mcp-client', ...fields })).result.isError, action).toBe(false);
-    expect(commands.at(-1)).toMatchObject({ type: 'eval-avalanche', ...fields });
+  const groups: Record<string, [string[], Record<string, unknown>]> = {
+    chippy_avalanche_capture: [['status', 'install', 'uninstall', 'clear'], { options: { detectionMode: 'full', historySize: 50, captureFibers: false } }],
+    chippy_avalanche_commits: [['summary', 'export', 'hot-sources', 'commit-list', 'commit-peek', 'debug-hook', 'describe-action', 'export-last'],
+      { limit: 6, count: 8, top: 9, by: 'sources', commitId: 3, include: ['sources'], maxItems: 15, sourceId: 'Counter#1', hookIndex: 0, window: 4, actionId: 2 }],
+    chippy_avalanche_timeline: [['timeline', 'network', 'perf', 'console', 'dom-diff'],
+      { fromCommit: 1, toCommit: 4, top: 9, match: 'api', by: 'start', window: 4, initiators: ['fetch'], types: ['mark'], levels: ['error'], includeChippy: true, maxItems: 15, minRequestMs: 5, minIdleMs: 50, exclude: 'ws', format: 'map' }],
+  };
+  for (const [name, [actions, extra]] of Object.entries(groups)) {
+    for (const action of actions) {
+      const fields = { action, ...extra };
+      expect((await call(first, name, { clientId: 'mcp-client', ...fields })).result.isError, action).toBe(false);
+      expect(commands.at(-1)).toMatchObject({ type: 'eval-avalanche', ...fields });
+    }
   }
+  // Capture control is the only Avalanche tool that changes page state.
+  const { tools } = await first.listTools();
+  const hints = Object.fromEntries(tools.filter(tool => tool.name.startsWith('chippy_avalanche_')).map(tool => [tool.name, tool.annotations?.readOnlyHint]));
+  expect(hints).toEqual({ chippy_avalanche_capture: false, chippy_avalanche_commits: true, chippy_avalanche_timeline: true });
+  // Commit reads fail before reaching the page when an action's id is missing.
+  const sent = commands.length;
+  for (const [action, error] of [['commit-peek', 'commitId'], ['debug-hook', 'sourceId and hookIndex'], ['describe-action', 'actionId']]) {
+    const result = await call(first, 'chippy_avalanche_commits', { clientId: 'mcp-client', action });
+    expect(result.result.isError, action).toBe(true);
+    expect(JSON.stringify(result.result.content), action).toContain(`${error} required for ${action}`);
+  }
+  expect(commands).toHaveLength(sent);
 });
 
 it('preserves explicit targets, callback arguments and schedule ownership', async () => {

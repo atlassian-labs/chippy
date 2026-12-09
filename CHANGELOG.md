@@ -75,7 +75,7 @@ must stay compatible with the extension version in the store.
   rejections, each with the caller's location, a stack for errors and warnings,
   and a repeat count for consecutive identical messages. `avalanche-console
   <clientId> [levels] [top] [match] [fromCommit] [toCommit]` (also offline and
-  in the MCP `chippy_avalanche` tool) lists them with the commit each followed
+  in the MCP `chippy_avalanche_timeline` tool) lists them with the commit each followed
   and a summary naming the first error; `commit-peek` include `console` and
   `avalanche-summary` `console` carry them too. Chippy's own messages are
   flagged and left out by default. `avalanche-timeline` tells errors and warnings
@@ -242,6 +242,23 @@ must stay compatible with the extension version in the store.
 - The Chippy panel is 380 px wide, capped to the viewport, and its header no
   longer shows "via extension"; hover the connection state for the route that
   loaded Chippy.
+- MCP tools have a title, and each parameter has a description. Tool
+  descriptions are half as long; rules that apply to one parameter, such as
+  passing the annotation cursor, moved to that parameter's description. The
+  Avalanche install options now name `detectionMode`, so agents no longer pass
+  an invalid `sources` key. `chippy_status` and `chippy_pages` reject
+  arguments, and the server reports the package version instead of `0.1.0`.
+- Breaking for MCP callers: `chippy_avalanche` is split into
+  `chippy_avalanche_capture` (`status`, `install`, `clear`, `uninstall`),
+  `chippy_avalanche_commits` (`summary`, `hot-sources`, `commit-list`,
+  `commit-peek`, `debug-hook`, `describe-action`, `export`, `export-last`), and
+  `chippy_avalanche_timeline` (`timeline`, `network`, `perf`, `console`,
+  `dom-diff`). The `action` values and fields are unchanged, so move each call
+  to the tool that owns its action. Only the capture tool is marked as changing
+  page state, so hosts no longer ask to confirm every read. The commits tool
+  rejects `commit-peek` without `commitId`, `debug-hook` without `sourceId` and
+  `hookIndex`, and `describe-action` without `actionId` before reaching the
+  page. The ignored `depth` field is gone from MCP; the CLI still accepts it.
 
 ### Fixed
 
