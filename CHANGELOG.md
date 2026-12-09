@@ -239,6 +239,15 @@ must stay compatible with the extension version in the store.
 
 ### Changed
 
+- The Chippy skill's `SKILL.md` is about 37% shorter (55.5 KB to 35.1 KB). Bootstrap
+  details, the in-page UI, iframes, wait-mode semantics, runtime globals, React and
+  pack compatibility, and source-metadata mapping moved to the new
+  `references/connection.md`; the full shell signatures, fiber-state, and A/B
+  semantics now live only in `references/command-surface.md`; per-view performance
+  field descriptions stay in `references/avalanche-detector.md`. Gates and routing
+  stay inline, each moved section leaves a conditional pointer, and agent behavior
+  on a 30-scenario evaluation is unchanged or better.
+
 - The Chippy panel is 380 px wide, capped to the viewport, and its header no
   longer shows "via extension"; hover the connection state for the route that
   loaded Chippy.
