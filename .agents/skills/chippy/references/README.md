@@ -7,6 +7,7 @@ Choose the Chippy decision in front of you—position evidence, trace the page, 
 | Need | Read | What it gives you |
 |---|---|---|
 | Connect through an MCP-capable host | [MCP](mcp.md) | Automatic helper startup, typed tools, lifecycle, and sandbox requirements |
+| Connect a page or check runtime integration | [Connection](connection.md) | Delivery routes, console import, reload and initial-load rules, in-page UI, iframes, wait mode, runtime globals, React compatibility, plugins, packs, and source metadata |
 | Position an uncertain case | [Cynefin and OODA](cynefin.md) | The permitted evidence move for Clear, Complicated, Complex, Chaotic, or unpositioned work |
 | Define proof and edit gates | [Operating model](operating-model.md) | Observation contract, proof packet, confidence rule, and Apply gate |
 | Select an exact workflow | [BDD router](bdd-router.md) | Situation-to-procedure routing with completion checks |
