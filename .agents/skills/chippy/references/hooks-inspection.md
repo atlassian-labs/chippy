@@ -59,3 +59,7 @@ Note: if you hit `truncated: true` at 500 in practice, that is a signal to impro
 **To locate a specific hook**, first use an existing `useDebugValue`, `State`, or `Ref` landmark and its neighboring indexes. If multiple source call sites still fit, report the ambiguity. Adding a new `useDebugValue` is a source edit and requires user intent plus the normal P-15/P-16 gate before changing the code.
 
 **Hook index is stable within a render** but shifts if hooks are added/removed. Always re-run `probe-hooks` after code changes.
+
+## Recommend `useDebugValue` labels
+
+When a custom hook's state is hard to identify, or the same question will recur, recommend that the user add `useDebugValue(label)` to that hook; Chippy then finds it with `find-fibers --grep <label> --in debug` after the [debug replay preflight](active-stimulus.md#debug-replay-preflight). Labels exist only in development builds. Adding one is a source edit: do not add it without the user's consent.
