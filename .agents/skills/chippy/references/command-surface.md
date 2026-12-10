@@ -6,7 +6,7 @@ alternative transport for the main inspection loop.
 
 Map each task to the public shell command that owns it. Run `./scripts/chippy.sh help` from the skill directory for mechanical signatures and [command-output-formats](command-output-formats.md) for exact response shapes.
 
-Every command that contacts the helper must run outside the agent sandbox. The agent runs the command; the user only controls visible browser actions when required.
+Every command that contacts the helper must run outside the agent sandbox. The agent runs the command; the user only controls visible browser actions when required. Do not append `&` to `start`; the wrapper manages background startup.
 
 ## Recipe lookup
 
@@ -71,6 +71,10 @@ Start value traces with `probe-dom`, then owners, then props. Open the reported 
 Run the [debug replay preflight](active-stimulus.md#debug-replay-preflight) before `explain-component`, `describe-component`, or `inspect-fiber-structure`.
 
 Load [active-stimulus](active-stimulus.md) before an active command. A `fiber:*` token lives in the current page realm, but React may replace the current fiber after any commit. Re-run `find-fibers` after state changes, interactions, HMR, navigation, or reload instead of assuming a remembered token still points at the current alternate.
+
+For before/after investigation, run `fiber-state-capture` in each state, including on different connected pages, then compare the returned `state:*` ids. Captures fingerprint every named fiber's props and stay inside helper memory; commands return only capture summaries and a bounded structural diff. Matching first uses structural ancestry and then a unique component/source/key token when wrappers differ. Function props compare by name and arity, not closure identity. Captures are read-only, survive page navigation or disconnect while the helper remains running, and are evicted oldest-first after 20 entries.
+
+For one page under two conditions (a flag, a build, the React Compiler), compare groups of runs instead of two states. The A/B workflow is CLI-only; MCP has no A/B tool. Each `ab-capture` saves one run as a numbered sample in an arm directory; take 2–3 per condition, since early runs often do extra work. `ab-compare` counts a behavior key as a difference only when it is stable inside each arm and differs between them. Chippy does not switch the condition; follow [A/B testing](ab-testing.md).
 
 ## Avalanche capture and analysis
 
@@ -190,7 +194,7 @@ avalanche-uninstall <clientId>
 avalanche-recapture <clientId> [detectionMode]
 avalanche-debug-hook <clientId> <sourceId> <hookIndex> [window] [sourceMaps=true|false]
 avalanche-save <clientId> <file> [count]
-avalanche-offline <file> <summary|commit-list|commit-peek|hot-sources|describe-action|network|timeline|dom-diff|source-search> [args...]
+avalanche-offline <file> <summary|commit-list|commit-peek|hot-sources|describe-action|network|perf|timeline|dom-diff|source-search> [args...]
 eval-page <clientId> <snippet-file-or-name|-> [--allow replay] [--script-timeout ms] [--key value ...]
 eval-snippets
 avalanche-arm <clientId> <origin> [maxCommits] [captureFibers=true|false] [detectionMode=sources|full|stats|amplifiers]

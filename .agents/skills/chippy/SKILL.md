@@ -46,7 +46,7 @@ Before `explain-component`, `describe-component`, or `inspect-fiber-structure`, 
 | What computed CSS does this element, an ancestor, or a descendant have? | `get-computed-style <clientId> <probeId> [parentLevel] [selector]`; matched rules travel in the probe snapshot's `matchedStyles` | The resolved `getComputedStyle` values are read for the exact probed node, its Nth DOM ancestor, or a `selector` match inside it. |
 | What is inside this component? | `explain-component`; use `describe-component` for the detailed hook tree | The component's structure is described, with replay status and warnings disclosed. |
 | What changed between two rendered states or pages? | `fiber-state-capture` before and after → `fiber-state-compare` | The bounded diff names matched fibers and added, removed, or changed props without returning either full capture. |
-| Does a flag, build, or other condition change performance without changing what the user sees? | Load [A/B testing](references/ab-testing.md): per run, reset and stimulate, then `ab-capture <clientId> <armDir>`; 2–3 runs per condition; `ab-arm` → `ab-compare <armA> <armB>` | `verdict` is `equivalent` or `behavior-changed` with stable differences listed, and `performance` names counts that are better or worse beyond in-arm noise. `inconclusive` means more samples are needed. |
+| Does a flag, build, or other condition change performance without changing what the user sees? | CLI-only (no MCP tool); Chippy does not switch the condition. Load [A/B testing](references/ab-testing.md): per run, reset and stimulate, then `ab-capture <clientId> <armDir>`; 2–3 runs per condition; `ab-arm` → `ab-compare <armA> <armB>` | `verdict` is `equivalent` or `behavior-changed` with stable differences listed, and `performance` names counts that are better or worse beyond in-arm noise. `inconclusive` means more samples are needed. |
 | Why is an interaction slow, late, or re-rendering? | `avalanche-arm` → reproduce the interaction → `avalanche-summary`; then follow [perf triage](references/perf-triage.md): decide waited vs worked before reading render counts | The triage line names waited vs worked, trigger vs collateral, the matched pattern, its evidence status, and the fix ladder rung. |
 | Which fix should a confirmed performance finding get, and how is it proven? | [fixing-performance](references/fixing-performance.md): protection inventory → fix ladder → report gate; verify with [A/B testing](references/ab-testing.md#verifying-a-fix) | The fix is the lowest rung that removes the measured friction, every protection is kept, and `ab-compare` shows the change. |
 | Would React Compiler fix this, or is a component compiled? | [react-compiler](references/react-compiler.md) | The cost is classified as identity-driven or not, and compilation is confirmed from runtime or source. |
@@ -56,7 +56,7 @@ Before `explain-component`, `describe-component`, or `inspect-fiber-structure`, 
 | Which hook is suspicious? | Use `avalanche-debug-hook` only after a capture identifies `sourceId + hookIndex` | Primitive/custom-hook ownership and next remediation branch are named. |
 | Is a Context driving re-renders, or does the page use legacy context? | Follow [P-08](references/procedures.md): `eval-page <clientId> find-context-providers` → `eval-page <clientId> count-context-consumers --name <regex>`; `eval-page <clientId> find-legacy-context` for legacy context | Provider identity and consumer blast radius are measured, or legacy producer/consumer pairs are listed. |
 | Does the task require browser automation? | If the user already placed P1/P2 on a connected page, run `handoff-to-playwright <clientId>` ([playwright-probes](references/playwright-probes.md)); otherwise load [playwright-cli-setup](references/playwright-cli-setup.md) for ad-hoc work or [test-mode-playbook](references/test-mode-playbook.md) for scripted/CI loops | The same interaction and structured evidence can be replayed. |
-| Is the page production/minified? | Run `probe-owners`; it returns the component parent chain labeled `ownerStackKind: "parents"`. Entries with `minifiedName` and `definition` carry authored names that Chippy recovered from the page's source maps ([production component names](references/command-output-formats.md#production-component-names)). Follow the target's `breadcrumbs`: ranked `whereToLook` locations by `confidence`, `grep` strings to search the repository for, and `limits`. Then use `nearestTestId` and the component stack | The result is bounded by the available production evidence; without source maps, names stay minified. |
+| Is the page production/minified? | Run `probe-owners`; it returns the component parent chain labeled `ownerStackKind: "parents"`, with authored names recovered from source maps where available ([production component names](references/command-output-formats.md#production-component-names)). Follow the target's `breadcrumbs` (`whereToLook`, `grep`, `limits`), then `nearestTestId` and the component stack | The result is bounded by the available production evidence; without source maps, names stay minified. |
 | Is connection, injection, or capture broken? | Load [troubleshooting](references/troubleshooting.md) | The failing layer and one recovery action are explicit. |
 | Should the current task wait for a newly attached browser intent? | `wait <clientId> [timeoutSeconds] [afterSequence]`; after handling one annotation, `ack` it, then wait again with the returned `cursor` while the user-requested loop remains active; stop after two consecutive empty timeouts | One annotation event is returned with its probe subject, intent, and comment, or the bounded wait times out. |
 
@@ -68,23 +68,15 @@ Use [bdd-router](references/bdd-router.md) when the situation needs the complete
 
 - A probe identifies one exact DOM element rendered by one bundle. Its source location, fiber, owner chain, and marker coordinates are facts for that snapshot.
 - Open `source.fileName` at `lineNumber` directly once it is an authored path. On React 19, an initial `http(s)` module URL is the generated fallback; read the following `*-source-resolved` snapshot or run `describe-component` before treating its line as a repository position. Do not grep for a file the probe already identified. Search is the last resort after the runtime-to-source chain is exhausted.
-- Development source metadata is version-dependent: React <=18 supplies `_debugSource`; React 19 supplies `_debugStack`. Chippy filters dependency frames, fetches the served module in the page realm, decodes its inline or external source map, and republishes the authored file/line. It also corrects `_debugSource` lines that a dev-server transform shifted before JSX compilation, such as Vite's Fast Refresh header. `find-fibers`, `describe-component`, and `explain-component` return the mapped position. Absence of `_debugSource` alone is not production evidence.
+- Absence of `_debugSource` alone is not production evidence; React 19 supplies `_debugStack` instead. Read [connection](references/connection.md#source-metadata-by-react-version) when source positions look shifted or unmapped.
 - Read every returned field. Props, owner indices, keys, test IDs, hook counts, and source locations can each change the next move.
 - Static source proves what code can do. Runtime evidence proves what happened in this run. Never promote code shape, a global's presence, or a hot component into a runtime cause.
 - Screenshots confirm appearance; they do not replace probe, fiber, action, or commit evidence.
 
+
 ### Keep the proof loop bounded
 
-Every case follows **Mise en Place → Observe → Define → Prove → Maybe Apply → Verify**:
-
-- **Mise en Place:** stage the exact page and state, confirm helper connection, and select the first read-only signal.
-- **Observe:** name the live page, probe, fiber, interaction, load window, or measured signal.
-- **Define:** state the case, invariant, domain, scope, and missing fact.
-- **Prove:** repeat bounded OODA moves until runtime, structure, source, and signal evidence agree or the exact gap is known.
-- **Apply:** edit source only when user intent permits it and the proof packet identifies the fix, the protections it keeps, the expected change, and repeatable verification.
-- **Verify:** reproduce the same signal after HMR or reload. Automated work compares structured outputs, not one screenshot; a performance fix is compared as A/B arms.
-
-OODA **Act** is an evidence move; it is not Chippy **Apply**. Load [operating-model](references/operating-model.md) for the proof-packet and per-domain confidence contracts, and [cynefin](references/cynefin.md) for domain-specific moves.
+Every case follows **Mise en Place → Observe → Define → Prove → Maybe Apply → Verify**: stage the exact page and state, name the live signal, state the invariant and missing fact, repeat bounded OODA moves until runtime, structure, source, and signal agree, edit only when user intent permits and the proof packet names the fix, its protections, and repeatable verification, then reproduce the same signal after HMR or reload. OODA **Act** is an evidence move, not Chippy **Apply**. Read [operating-model](references/operating-model.md) for the proof-packet and confidence contracts, and [cynefin](references/cynefin.md) for domain-specific moves.
 
 ### Ask before crossing these boundaries
 
@@ -104,21 +96,7 @@ OODA **Act** is an evidence move; it is not Chippy **Apply**. Load [operating-mo
 
 ## React compatibility
 
-Chippy requires no React or React DOM package patch. Avalanche uses DevTools
-commit callbacks until a callback from an optional commit metrics adapter, which
-a plugin supplies, proves that host instrumentation is live; a seeded metrics
-object alone does not establish support. Both callback orders produce one
-capture per commit, with adapter counters preserved when supplied. Adapter
-counters remain optional evidence.
-Chippy ships no built-in plugins. Plugins that a packed build or the page
-registers are off until the user enables them in the Chippy panel's settings,
-after which the page must reload; on a page already loaded,
-`__AVALANCHE__.enablePlugins([...ids])` enables them for later probes and the
-next Avalanche install, without initial-load metrics. `status().metricsAdapter` names the active adapter; `listPlugins()` lists the registered plugins and which ones run.
-Packs are JSON plugins a product team shares and loads into Chippy. `status().packs` lists the loaded packs and each pack's `extensions[].reportKey`; before reading a pack's boundary kinds or its `report.hooks["<pack>.<extension>"]` evidence, read the `instructions`, which also travel in each `report.hooks[<key>].instructions`. `avalanche-status` returns each extension's `start`, `end`, and errors under `hooks`, and `avalanche-commit-peek` returns its per-commit result in the `hooks` slice, included by default. Treat `hooks[<key>].errors`, `compileErrors`, and `initErrors` as a broken pack, not as page behavior. A pack with `skipped: "url"` is scoped by its `matches` to other pages and runs nothing here. Non-empty `skippedKeys` or `needsNewerChippy: true` means the pack expects a newer Chippy: the rest of it loaded, and its `warnings` say what is missing. When the user asks for a pack, write it with [packs](references/packs.md): it covers the shape, the script lifecycle, the `onInit` cleanup that lets a new version replace the old one, and iterating with `registerPack` on the live page.
-React must see the DevTools hook when its renderer evaluates for commit capture
-and dispatcher-backed replay; importing Chippy afterward cannot retroactively
-register a renderer. Use fiber-only reads when that integration is unavailable.
+Chippy requires no React or React DOM package patch. React must see the DevTools hook when its renderer evaluates for commit capture and dispatcher-backed replay; importing Chippy afterward cannot retroactively register a renderer, so use fiber-only reads when that integration is unavailable. Before reading a loaded pack's boundary kinds or `report.hooks["<pack>.<extension>"]` evidence, read its `instructions`; treat `hooks[<key>].errors`, `compileErrors`, and `initErrors` as a broken pack, not page behavior. Read [connection](references/connection.md#react-compatibility-plugins-and-packs) for metrics adapters, plugins, pack scoping and version fields, and [packs](references/packs.md) to write a pack.
 
 ## Connection and bootstrap
 
@@ -137,144 +115,21 @@ Each route below loads the same page runtime. The extension is one delivery rout
 | Storybook addon (`addons: ['@atlassian/chippy/storybook']`, Storybook 10.3+) | User, in the Storybook configuration | `page-reload` uses Storybook `FORCE_REMOUNT` to remount the SUT without reloading the preview iframe. | The story's mount, through the remount. |
 | Console/module import, including `connectChippy()` from `@atlassian/chippy/browser` | User or page code, in the current document | Full reload/navigation removes Chippy; run the import again. | No: use mid-page capture. |
 
-The extension toolbar popup shows the Chippy mark and name with Enable and Disable for the current origin. The in-page UI starts as one small bottom-corner Chippy button. Expand it to reveal compact `P1 — drag to source` and `P2 — drag to source` rows; each row is the probe's dock and expands into its details once placed. Dragging a probe out keeps the panel expanded, and a placed probe is document-anchored so it moves with its target during page scroll. Hover the connection state in the panel header to see the route that loaded Chippy (`Loaded via extension`, `via import`, and so on, with `who` and `reloadAction`). A red `Runtime missing · reload` badge means `avalanche.iife.js` is absent, so probes cannot read components; click it to reload with the runtime. The gear contains the helper URL and a switch for each plugin a packed build ships. Active probes: Choosing Explain or Investigate sends the annotation; Change stays a draft until Enter is pressed in the comment, and Enter also sends any edited comment; Shift+Enter inserts a newline. The probe then shows it as queued for the agent until the agent acknowledges it. Storybook intentionally keeps its probe dock in the preview because its details panel lives in the manager frame.
+Each connected page reports `integration.kind`, `who`, `source`, `reinjectsOnReload`, and `reloadAction`. Use those fields instead of inferring how Chippy arrived; a user-driven integration (Storybook addon, console import) takes precedence over the extension.
 
-Each connected page reports `integration.kind`, `who`, `source`, `reinjectsOnReload`, and `reloadAction`. Use those fields instead of inferring how Chippy arrived.
+- **Reload:** on console-import or `connectChippy()` pages a reload removes Chippy, so **do not use `reload-with-avalanche`**; use mid-page capture (`avalanche-arm` or `avalanche-install`, then a controlled stimulus), or, for initial load, switch to a route that loads Chippy before page scripts (extension, local proxy, Storybook addon, Playwright pre-page start-up).
+- **Console import:** `import('http://127.0.0.1:7823/__chippy/inject.mjs')` installs Chippy and the bridge with no panel; add `?ui=panel` when the user wants to place P1/P2 themselves. Repeat it after reload or navigation. A strict Content Security Policy blocks it; on a local dev server use `proxy-start <targetPort> <originalUrl>` instead.
+- **Iframes:** each frame that loads Chippy is its own client. Target the iframe's `clientId` (find it by `page.url` and `page.frame`), never the parent's; `activate <clientId>` shows the panel in a frame.
+- **Globals:** `window.__CHIPPY` and `window.__AVALANCHE__` prove loading, not behavior; verify with command output, commit count, or another observed state transition.
+- **Wait mode:** run `wait` only when the user explicitly requests a loop. Pass the previous `cursor`, `ack <clientId> <sequence>` after handling each annotation, and stop after two consecutive empty timeouts, telling the user the last cursor. Never touch host lifecycle hooks.
 
-### Iframes
-
-Each frame that loads Chippy, same-origin or cross-origin, connects as its own page with its own `clientId`. Every command targets one frame: to read or click inside an iframe, use the iframe's client, not its parent's. `page.frame` in `pages` places a client in the frame tree: `isTop`, `path` (frame indexes from the top window), `parentClientId`, `topClientId`, and `childClientIds`. A link appears only when Chippy runs in both frames and both confirm it. Select a frame client by its `page.url` and its `page.frame` link; never assume the top page's client covers iframe content.
-
-- Extension: enabling an origin enables Chippy in every frame of that origin, including an iframe inside a page whose origin is not enabled. Chippy is not injected into that parent page.
-- Playwright: pre-page init scripts run in every frame. For the ad-hoc import, evaluate the import in each `page.frames()` entry you need.
-- Console import: run it in the iframe's context (DevTools console context selector).
-- Proxy: only the document whose path matches `originalUrl` gets Chippy.
-
-An iframe connects without showing the Chippy panel, so the user sees one panel, on the top page. When the user asks for Chippy in an iframe, run `activate <clientId>` on that frame's client. The frame remembers the choice under its address and shows the panel again when it loads; `page.frame.panelRemembered` reports it. `deactivate <clientId>` hides the panel and forgets the choice. `ensure-probes` shows probes in a frame without remembering.
-
-An explicitly user-driven integration, such as the Storybook addon or a console import, takes precedence over the extension, which stands down while that owner is live. On a Storybook page, `pages` reports the `storybook` integration, not `extension`; read `integration.kind` instead of inferring the owner.
-
-For a user-controlled page without the extension, run this in the browser console:
-
-```js
-import('http://127.0.0.1:7823/__chippy/inject.mjs')
-```
-
-The single `import(...)` is all that is needed: the ESM bootstrap installs Chippy, loads the Avalanche bridge runtime (so fiber-backed reads and captures work immediately — no second asset), and activates probes for the current document. It renders no in-page control panel/overlay. When the user wants to place probes without the extension, import `http://127.0.0.1:7823/__chippy/inject.mjs?ui=panel` instead; it adds the same P1/P2 launcher and panel, without the settings gear. After reload or navigation, import again. A strict Content Security Policy blocks the import; on a local dev server, use the proxy instead, which removes the page's CSP headers.
-
-For pages where reload destroys Chippy (console import or `connectChippy()`), **do not use `reload-with-avalanche`**. The correct workflow is mid-page capture: import Chippy once, install/arm Avalanche on the live page (`avalanche-install` or `avalanche-arm`), then trigger a controlled render stimulus such as `fiber-schedule-update` / the stability nudge. `reload-with-avalanche` is for routes that load Chippy before page scripts on the reloaded document: the extension, the local proxy, and the Storybook addon. On Storybook, its reload step is a `FORCE_REMOUNT` of the current SUT, not an iframe navigation. A Playwright page with the pre-page start-up variant installs the detector on every document itself, so a plain `page.reload()` captures the load.
-
-The helper serves matching source maps alongside its Avalanche bundles; browser
-developer tools can resolve the runtime frames without missing-map requests.
-
-For an agent-driven Playwright browser, follow [mode-a-injection](references/mode-a-injection.md) for the loader variants and their capture limits, and [playwright-cli-setup](references/playwright-cli-setup.md) for ad-hoc `playwright-cli` sessions. The classic fallback requires `inject.js` followed by `avalanche.iife.js`; `bridge module not loaded` means the second asset is missing.
-
-### Explicit wait mode
-
-`wait <clientId> [timeoutSeconds] [afterSequence]` performs one cancellable long poll inside the current agent turn. It returns the oldest `marker-annotation-change` event after the cursor, or waits for the next one. Reading does not remove events, so always pass the previous result's `cursor` when you wait again; an event that arrived between waits then comes back immediately. A timeout is an ordinary empty result, not a failure. `missed: true` means events were evicted before you read them; tell the user. When the user explicitly requests a loop, handle the returned annotation, run `ack <clientId> <sequence>` so the page clears that note and shows it done, and invoke `wait` again with the cursor. Stop when the task is interrupted, the user ends loop mode, or two consecutive waits time out with no annotation and no user message. Then tell the user the loop stopped and give the last cursor; annotations sent later stay in the log, so the next wait from that cursor still returns them. Do not keep re-arming an idle loop. Acknowledge only after you finish the annotation.
-
-Chippy owns only its browser integration, helper queue, and explicit commands. It must not discover, install, edit, merge, or depend on Codex, Cursor, Claude, or other host lifecycle hooks. If an environment cannot keep an ordinary tool call open, report that capability gap instead of taking over host configuration.
-
-### Runtime globals
-
-Only these globals are public Chippy state:
-
-| Global | Meaning |
-|---|---|
-| `window.__CHIPPY` | Chippy core is loaded. |
-| `window.__AVALANCHE__` | Avalanche and bridge-backed capabilities are loaded. |
-
-Global presence proves loading, not behavior. Verify callbacks and integrations through page summaries, command output, probe output, commit count, or another observed state transition. Do not use lowercase variants or `window.__chippyPageBridge` as a top-level success signal.
+Read [connection](references/connection.md) for the panel UI, iframe and Playwright injection details, the full reload rules, wait-mode semantics, and runtime globals; [mode-a-injection](references/mode-a-injection.md) for Playwright loader variants.
 
 ## Command surface
 
 Run commands from the skill directory as `./scripts/chippy.sh <command> [args]`. Every command that contacts the helper must run outside the sandbox. Do not ask the user to run it. Do not append `&` to `start`; the wrapper manages background startup.
 
-The public shell contract is:
-
-```text
-start | stop | health | inject-url
-recipes <query...> [--limit N]
-pages [slice] | recent-pages | page <clientId> [slice]
-snapshot <clientId> [slice] | request-snapshot <clientId>
-wait <clientId> [timeoutSeconds] [afterSequence] | ack <clientId> <sequence>
-activate <clientId> | deactivate <clientId>
-context-ui <clientId> <on|off>
-ensure-probes <clientId> | clear-probes <clientId>
-show-status <clientId> <text> | hide-status <clientId>
-command <type> [clientId]
-
-get-computed-style <clientId> <probeId> [parentLevel] [selector]
-probe-dom <clientId> <probeId> [parentLevel]
-probe-parents <clientId> <probeId> [max]
-probe-boundaries <clientId> <probeId> [max]
-probe-owners <clientId> <probeId>
-probe-owner <clientId> <probeId> <ownerIndex>
-probe-props <clientId> <probeId> [ownerIndex]
-probe-prop-value <clientId> <probeId> <propName> [ownerIndex]
-probe-hooks <clientId> <probeId>
-probe-hooks-summary <clientId> <probeId>
-
-page-click <clientId> <selector|probeId|fiberId>
-fiber-prop-contract <clientId> <fiberId> <propName>
-fiber-invoke <clientId> <fiberId> <propName> [--args JSON]
-fiber-schedule-update <clientId> <fiberId> [--ownerIndex N]
-find-fibers <clientId> [--name regex] [--file regex] [--prop name] [--testid regex] [--text regex] [--grep regex [--in props,state,debug|all] [--depth N]] [--max N]
-fiber-state-capture <clientId> [label] [maxFibers]
-fiber-state-list
-fiber-state-compare <beforeCaptureId> <afterCaptureId> [maxChanges]
-ab-capture <clientId> <armDir> [label] [maxFibers]
-ab-arm <arm> [--skip N] [--top N]
-ab-compare <armA> <armB> [--skip N] [--top N]
-page-boundaries <clientId> [max]
-inspect-fiber-hooks <clientId> <fiberId>
-inspect-fiber-hooks-summary <clientId> <fiberId>
-inspect-fiber-props <clientId> <fiberId>
-inspect-fiber-owners <clientId> <fiberId>
-inspect-fiber-parents <clientId> <fiberId> [max]
-inspect-fiber-boundaries <clientId> <fiberId> [max]
-inspect-fiber-structure <clientId> <fiberId> <hookIndex> [windowSize]
-explain-component <clientId> <probeId|fiberId|name> [--text|--json|--complexity]
-describe-component <clientId> <fiberIdOrName> [--text|--json]
-
-avalanche-clear <clientId>
-avalanche-status <clientId>
-avalanche-export <clientId> [lastN]
-avalanche-hot-sources <clientId> [limit]
-avalanche-summary <clientId> [top] [maxItems]
-avalanche-commit-list <clientId> [top] [by]
-avalanche-commit-peek <clientId> <commitId> [include] [depth] [maxItems]
-avalanche-describe-action <clientId> <actionId>
-avalanche-network <clientId> [top] [by] [match] [initiators] [windowMs]
-avalanche-perf <clientId> [types] [top] [match] [fromCommit] [toCommit]
-avalanche-console <clientId> [levels] [top] [match] [fromCommit] [toCommit]
-avalanche-timeline <clientId> [fromCommit] [toCommit] [minRequestMs] [exclude] [format]
-avalanche-dom-diff <clientId> [fromCommit] [toCommit] [match] [maxItems] [top]
-avalanche-install <clientId> [detectionMode]
-avalanche-uninstall <clientId>
-avalanche-recapture <clientId> [detectionMode]
-avalanche-debug-hook <clientId> <sourceId> <hookIndex> [window] [sourceMaps=true|false]
-avalanche-save <clientId> <file> [count]
-avalanche-offline <file> <summary|commit-list|commit-peek|hot-sources|describe-action|network|perf|timeline|dom-diff|source-search> [args...]
-avalanche-arm <clientId> <origin> [maxCommits] [captureFibers=true|false] [detectionMode=sources|full|stats|amplifiers]
-avalanche-disarm <clientId> <origin>
-reload-with-avalanche <clientId> <origin> [maxCommits] [timeoutMs] [settleMs] [captureFibers=true|false] [detectionMode=sources|full|stats|amplifiers]
-
-eval-page <clientId> <snippet-file-or-name|-> [--allow replay] [--script-timeout ms] [--key value ...]
-eval-snippets
-page-reload <clientId>
-page-wait-reload <clientId> [timeoutMs]
-handoff-to-playwright <clientId> [url] [probeIdsCsv] [browserName] [headless]
-proxy-state | proxy-start <targetPort> [originalUrl] | proxy-stop
-```
-
-`recipes` is a local, dependency-free search over `references/recipes.txt`; it does not contact the helper or page. The corpus keeps one complete recipe per line for direct `rg`/`grep` lookup. The command streams the corpus twice to compute a BM25-style rank with prefix and one-edit typo matching, retains only the requested top results, defaults to five, and accepts limits from 1 through 20.
-
-For before/after investigation, run `fiber-state-capture` in each state, including on different connected pages, then compare the returned `state:*` ids. Captures fingerprint every named fiber's props and stay inside helper memory; commands return only capture summaries and a bounded structural diff. Matching first uses structural ancestry and then a unique component/source/key token when wrappers differ. Function props compare by name and arity, not closure identity. Captures are read-only, survive page navigation or disconnect while the helper remains running, and are evicted oldest-first after 20 entries.
-
-For one page under two conditions (a flag, a build, the React Compiler), compare groups of runs instead of two states. Each `ab-capture` saves one run's Avalanche export and fiber state as a numbered sample in an arm directory; take 2–3 per condition, since early runs often do extra work. `ab-arm` reports whether one arm repeats and from which sample it settled. `ab-compare` counts a behavior key (fiber, prop, DOM change, console error or warning, request) as a difference only when it is stable inside each arm and differs between them, and compares React's work against the arms' own noise. Chippy does not switch the condition; follow [A/B testing](references/ab-testing.md).
-
-Use [command-surface](references/command-surface.md) to select a command and understand important modes. Use [command-output-formats](references/command-output-formats.md) when exact JSON or response semantics matter. The shell wrapper's `help` output is the mechanical signature check.
+Read [command-surface](references/command-surface.md) for the full signatures, fiber-state and A/B semantics, and capture modes, and [command-output-formats](references/command-output-formats.md) when exact JSON matters. `fiber-state-capture` returns a `state:*` id; pass the before and after ids to `fiber-state-compare`. `./scripts/chippy.sh help` is the mechanical signature check; `recipes <query...>` searches task recipes locally without contacting the helper.
 
 ## Probe and fiber interpretation
 
@@ -286,8 +141,7 @@ Use [command-surface](references/command-surface.md) to select a command and und
 - Read a resolved marker in this order: `nearestTestId` → confidence/note → DOM source → component source/name/key → props/prop names → hook count → owners → parents/component stack → matched styles.
 - `ownerIndex` is positional: `0` is the immediate owner, `1` its owner, and so on. Do not address owners by a possibly repeated display name.
 - If a probe lands on a wrapper, overlay, icon, or container, walk deterministically. Use `probe-dom [parentLevel]` for DOM ancestors, `probe-parents` for the React `fiber.return` chain, and `probe-owners` for `_debugOwner` ownership (check `ownerStackKind`; `parents` means no owner data exists). Do not replace coordinate truth with guessed intent.
-- When `markers[id].context` is non-null, read its `boundaries` after the generic component/source evidence: `{ error, suspense, ... }`, each with a `distance` (fiber hops from the probe). `error` and `suspense` are fiber-native React primitives and appear on any React page. Registered context providers and packs can add boundary kinds, such as a semantic or team owner (not the React render owner). Each block is clickable and reports an `inspect-boundary` signal to the backend (surfaced as `lastInspectedBoundary`). Both the in-page panel and the Storybook addon render the same three boundaries.
-- Snapshot boundary cards remain a compact nearest-boundary view. Use `probe-boundaries` when the full rendered parent chain matters, and `page-boundaries` when the question is page partitioning rather than one leaf. These commands are read-only and do not use debug replay.
+- When `markers[id].context` is non-null, read its `boundaries` (`error`, `suspense`, and any pack-added kinds, each with a `distance`) after the generic component/source evidence. Use `probe-boundaries` when the full parent chain matters and `page-boundaries` for page partitioning; both are read-only and do not replay.
 
 For a value trace, use this chain once:
 
@@ -297,7 +151,7 @@ probe-dom → probe-owners → probe-props / probe-prop-value → exact source f
 
 When the value is known but not where it renders, or it never reaches the DOM, start with `find-fibers <clientId> --grep <regex>` instead of placing a probe. Each hit names the fiber and the path (`props.…`, `hook[N:Family]…`, `state.…`, `debug(<customHook>)`); continue with `inspect-fiber-props`, `inspect-fiber-owners`, or `explain-component` on the returned `fiberId`.
 
-`useDebugValue` labels are the most reliable way to make custom-hook state findable: a label names the hook's meaning, while raw state is anonymous. When a custom hook's state is hard to identify, or the same question will be asked again, recommend that the user add `useDebugValue(label)` (or `useDebugValue(value, format)`) to that hook. Chippy then finds it with `--grep <label> --in debug` after the [debug replay preflight](references/active-stimulus.md#debug-replay-preflight). Labels exist only in development builds. This is a suggestion for the user's code, not a page mutation; do not add it without the user's consent.
+When custom-hook state is hard to identify, suggest that the user add a `useDebugValue` label; do not add it without consent ([hooks-inspection](references/hooks-inspection.md#recommend-usedebugvalue-labels)).
 
 When `hookCount > 50`, `parents > 50`, or `matchedStyles > 20`, map structure before drilling in. Use `explain-component` for the compact view and `describe-component` for the detailed hook listing. Both may attempt dispatcher-based debug replay, which executes component and hook bodies without scheduling an application update; check `replayStatus` and `warnings`. When replay is unavailable, the commands degrade to fiber-only evidence. Collapse repeated hook families unless the user asks for every hook.
 
@@ -316,21 +170,15 @@ Choose capture mode from the symptom:
 | Slow data load, request waterfall, or a commit that waits on a response | Either capture above, then `avalanche-network` | A request is listed once it finishes. Its commit links are proximity within a window (250 ms by default), not cause. No headers or bodies. |
 | What changed in the DOM, and in which order: flicker, content that appears and disappears, a node that is replaced instead of updated | Either capture above, then `avalanche-dom-diff` | Changes inside one commit have no order; order exists only between commits. DOM writes outside React are not recorded. |
 
-Decide first whether the user waited (a timer, a debounce, the network, a fallback) or the page worked (render, Effects, long tasks): [perf triage](references/perf-triage.md) routes each to its evidence, and render counts never explain a wait. Then read broad to narrow: start with `avalanche-summary <clientId>`, one read that returns the commit totals, the interaction timeline as text (`avalanche-timeline` has its structured waits, screen, and boundaries), the top commits by collateral with their timing, sources, changed hooks, and latest input, and each pack hook's result. Then `avalanche-hot-sources` → `avalanche-commit-list` → one `avalanche-commit-peek`. Do not open the full export first. Expand a `latestAction` id with `avalanche-describe-action`. When a capture is large or will be read more than once, run `avalanche-save <clientId> <file>` once (a `.gz` path writes it compressed, often 40x smaller), then read it with `avalanche-offline <file> <summary|commit-list|commit-peek|hot-sources|describe-action|network|perf|timeline|dom-diff|source-search>`.
+Decide first whether the user waited (a timer, a debounce, the network, a fallback) or the page worked (render, Effects, long tasks): [perf triage](references/perf-triage.md) routes each to its evidence, and render counts never explain a wait. Then read broad to narrow, starting with `avalanche-summary` (MCP `chippy_avalanche_commits` action `summary`) as the first read after any capture: `avalanche-summary` → `avalanche-hot-sources` → `avalanche-commit-list` → one `avalanche-commit-peek`; do not open the full export first. Expand a `latestAction` id with `avalanche-describe-action`. When a capture is large or will be read more than once, run `avalanche-save <clientId> <file>` once (a `.gz` path compresses it) and read it with `avalanche-offline`.
 
-Arm before the user or harness performs the slow interaction. Probes drill into the captured wave afterward; do not make probe placement a prerequisite for starting the recorder. The user can also record from the Chippy panel: **● Record** clears the capture, as `avalanche-clear` does, and **■ Stop** pauses it, so every `avalanche-*` read and `avalanche-save` covers only the recording. `avalanche-status` reports `paused: true` until the next Record or `avalanche-clear`.
+Arm before the user or harness performs the slow interaction; probe placement is not a prerequisite. The panel's **● Record** clears the capture and **■ Stop** pauses it (`avalanche-status` reports `paused: true`), so reads cover only the recording.
 
-Each commit records `ticks`, the render slices React ran for it: `1` is a render finished in one task, more means a time-sliced or repeated render, and `null` means the page exposes no signal (see `meta.renderTicks.reason`). Rank them with `avalanche-commit-list <clientId> 20 ticks`. Commit timings (`commit-peek ... timing`) are absolute `performance.now()` values on the page clock, shared with `PerformanceObserver` entries and DevTools traces. Avalanche also records the browser's performance entries while it captures, and saves them in the export: User Timing marks and measures, long animation frames (or long tasks), layout shifts, interaction events of 16 ms or more (other events from 50 ms), LCP, paint, and navigation. It names the component behind each shift source, event target, and LCP element when the entry arrives. `avalanche-perf <clientId> [types] [top] [match] [fromCommit] [toCommit]` lists them by type with a `summary` (CLS, long frames, total blocking time, worst interaction, LCP, FCP, TTFB, marks, measures) and the commits near each entry (`commits.during`, `commits.before`). Long frames caused by Chippy's own work are counted apart in `chippyFrames` and left out of those totals, including frames the browser attributes to a page script that wraps listeners; `chippyFrames.overlapping` counts the page's frames that ran during a Chippy command, which stay in the totals. A long frame whose `commits.during` lists several commits ran them without a paint between them. `avalanche-summary` carries the same `perf` summary and each top commit's `longFrame`; `commit-peek ... perf` lists the entries near one commit; `avalanche-timeline` draws long frames, measures, marks, and shifts. Use it when the symptom is a browser metric, then read the listed commits with `commit-peek`. The `perf-entries` snippet reads the browser's own buffers instead, for pages without a capture.
+Slow has two meanings: heavy CPU work that disturbs no one, and light work that keeps a fallback on screen. Report both, leading with what the user saw (`avalanche-timeline` `perceived`). When the client renders Mermaid, paste `payload.mermaid` into a ```` ```mermaid ```` block; otherwise, and in a terminal, use `payload.text`.
 
-Avalanche also records the page's network requests from Resource Timing while it captures: URL, initiator type, start, end, duration, status, and cache use. Requests Chippy makes itself are excluded. `avalanche-network <clientId> [top] [by] [match] [initiators] [windowMs]` lists them (sort `start`, `end`, or `duration`; `match` is a URL regex; `initiators` is a CSV such as `fetch,xmlhttprequest`). Each row names `startedAfter` (the commit that ended just before the request started), `startedDuringRender`, `landedBefore` (the first commit whose render started after the response finished), and `commitsInFlight`. From the commit side, `avalanche-commit-list` rows carry network counts, `by network` ranks commits by responses that landed before them, and `commit-peek ... network` lists those requests.
+`latestAction` is a clue, not causality. A confirmed root cause needs a source-to-collateral chain or source code that proves the update origin. Only `full` or `amplifiers` fill `trasherCounts`: read the running mode from `avalanche-status` `detectionMode`, and when triage began in `sources`, run `avalanche-recapture <clientId> full`, reproduce the identical interaction, and only then read `trasherCounts`. A rebuilt prop (`sameShallow: true`) is waste only when it reaches a `memo` boundary or measurable render cost ([render patterns](references/patterns-render.md)).
 
-Slow has two meanings. Heavy work can burn CPU without disturbing the user, and light work can still keep a fallback on screen. Report both, and lead with what the user saw. `avalanche-timeline <clientId>` puts input, requests, Suspense fallbacks, commits, long frames, and console errors and warnings on one clock, measured from the interaction. Its `perceived` summary lists each wait: when the fallback was shown and cleared, the requests that finished last before it cleared, and the updates that ran meanwhile. `settledAt` is when the last fallback of that interaction cleared. When you explain a load or an interaction and the client renders Mermaid, paste `payload.mermaid` into a ```` ```mermaid ```` block, so the reader sees network and rendering on one timeline, then explain it from `perceived`. Otherwise, and in a terminal, use `payload.text`. Commit bars have a length only when the report records render start; otherwise commits are points. Waits are named by a label from the boundary's parent and owner components (`payload.boundaries`), not by fiber depth. `payload.screen` gives VC50, VC90, and VC100: when 50%, 90%, and all of the viewport reached its final state; VC90 is when the page looks mostly finished, and lower is better. `late` names what kept changing after that. With `format map`, `payload.settleMapSvg` colors each area of the viewport by when it last changed; save it to a `.svg` file to show it. Screen changes come from React's committed nodes, so CSS animations and DOM writes outside React are not counted. Pair it with a `component-area` watch to say how much of the view each wait covered.
-
-Avalanche records what each commit changed in the DOM, read from the committed fibers. `avalanche-dom-diff <clientId> [fromCommit] [toCommit] [match] [maxItems] [top]` lists the commits in order. Each commit is one change set: React applied all of its changes before the browser could paint, so changes in one commit, in sibling branches or nested, happened together and have no order. Do not describe one as happening before another. Order exists only between commits. Each change has an op (`+` inserted, `-` removed, `~` updated, `move`, `show`/`hide` for Suspense content that stays mounted), the node (`tag[data-testid=…]`, `tag#id`, or `tag`), and `at`, the nearest components above it. `~` lists each changed prop as before and after; `+` and `-` give the start of the node's markup and its element count. `match` is a regex over all of these. Read `payload.text` first. `commit-peek ... dom` returns one commit's changes. DOM writes outside React, such as a library writing to the DOM directly, are not recorded. The capture keeps 50,000 changes and drops the oldest commits first; `install` option `domDiff: false` turns it off.
-
-`latestAction` is a clue, not causality. A confirmed root cause needs a source-to-collateral chain or source code that proves the update origin. Unmount and Suspense fields are branch signals; report DOM regions before wrapper names when the question is about DOM teardown.
-
-Every mode records which components rendered and their prop changes (`commit-peek include=rendered`). Outside `stats`, a `ref-changed` object or array prop also lists the keys whose values changed (`changedKeys`), or says `sameShallow: true` when none did: a new object with the same values, so that prop gave the render nothing new. `avalanche-summary` groups these per top commit in `rebuiltProps`. `stats` never sets `isSelfSource`, and only `full` or `amplifiers` fill `trasherCounts`. When amplifier evidence is required and triage began in the default `sources` mode, run `avalanche-recapture <clientId> full`, reproduce the identical interaction, and only then read `trasherCounts`. The user can switch modes too, with the panel's **Sources | Full** toggle, so read the running mode from `avalanche-status` `detectionMode` before relying on `trasherCounts`. A rebuilt prop is waste only when it reaches a `memo` boundary or measurable render cost; `rendered[]` does not say whether a component is memoized ([render patterns](references/patterns-render.md)). Load [avalanche-detector](references/avalanche-detector.md) for exact schemas and [fixing-performance](references/fixing-performance.md) for the fix ladder.
+Read [avalanche-detector](references/avalanche-detector.md) when you need a view's fields (ticks, perf entries, network rows, timeline screen metrics, DOM-diff ops, rendered props) and [fixing-performance](references/fixing-performance.md) for the fix ladder.
 
 ## Page scripts, snippets, and active stimuli
 
@@ -370,6 +218,7 @@ Open only the reference selected by the current condition. [The reference index]
 | Condition | Reference |
 |---|---|
 | Configure MCP, understand automatic startup, or select a typed tool | [MCP](references/mcp.md) |
+| Connect a page, read the panel, target an iframe, run wait mode, or check React and pack compatibility | [connection](references/connection.md) |
 | Position the work and choose evidence moves | [cynefin](references/cynefin.md), [operating-model](references/operating-model.md) |
 | Select a procedure | [bdd-router](references/bdd-router.md), then [procedures](references/procedures.md) |
 | Use an active stimulus | [active-stimulus](references/active-stimulus.md) |
