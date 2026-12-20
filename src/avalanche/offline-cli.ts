@@ -39,7 +39,8 @@ A/B (an arm is a directory of samples, or comma-separated sample files):
   ab-compare <armA> <armB> [--skip N] [--top N]
 
 commit-list sort keys: collateral sources restarts performedWork effects memos
-  callbacks contextUpdates unmountedComponents unmountedSubtrees ticks network
+  callbacks contextUpdates unmountedComponents unmountedSubtrees visitedFibers
+  bailouts visitedHostFibers hostUpdates ticks network
 commit-peek include values: stats,sources,timing,metrics,hooks,unmounts,actions,rendered,
   network,dom,perf,console
 perf types: mark measure long-animation-frame layout-shift event

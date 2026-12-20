@@ -85,6 +85,7 @@ import { applyRecordedRenames, createNameLedger } from './recorded-names';
 import { minifiedComponentName } from '../chippy-bridge/component-origin';
 import { createPropSummarizer } from './prop-summary';
 import { createPropKeyDiffer } from './prop-key-diff';
+import { countFiberWork } from './fiber-work';
 import { createRenderedEvidenceStore, DEFAULT_MAX_RENDERED_ENTRIES, type RenderedEvidenceStatus } from './rendered-evidence-store';
 import {
   CS_UNMOUNTED_COMPONENTS,
@@ -1312,7 +1313,10 @@ export function createAvalancheDetector(options: DetectorOptions = {}) {
       renderedEvidence.add(state.commits, perCommit.rendered);
     }
 
-    // Store commitStats: [collateral, sources, restarts, performedWork, effects, memos, callbacks, contextUpdates, unmountedComponents, unmountedSubtrees]
+    // React visits more than it renders: count the bailout walk too.
+    const work = countFiberWork(rootFiber);
+
+    // Store commitStats: [collateral, sources, restarts, performedWork, effects, memos, callbacks, contextUpdates, unmountedComponents, unmountedSubtrees, visitedFibers, bailouts, visitedHostFibers, hostUpdates]
     //
     // ALL fiber-walk-derived fields (collateral, sources, performedWork, effects,
     // memos, callbacks, contextUpdates) are real measurements that come from this
@@ -1337,6 +1341,10 @@ export function createAvalancheDetector(options: DetectorOptions = {}) {
       perCommit.contextUpdates,
       perCommit.unmountedComponents,
       perCommit.unmountedSubtrees,
+      work.visited,
+      work.bailouts,
+      work.hostVisited,
+      work.hostUpdates,
     ];
 
     if (perCommit.unmountSamples && perCommit.unmountSamples.length > 0) {

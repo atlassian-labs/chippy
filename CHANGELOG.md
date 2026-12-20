@@ -38,6 +38,15 @@ must stay compatible with the extension version in the store.
   `useCallback`, and `useEffect` dependencies that change on an equal
   re-render. `@atlassian/chippy/detectors/react` adds a `StabilityRender`
   wrapper. Package 1.2.0.
+- Avalanche counts the work React did in each commit, not only the components
+  that re-rendered: `commitStats[N]` gains `visitedFibers`, `bailouts` (components
+  React visited without re-rendering), `visitedHostFibers`, and `hostUpdates` at
+  positions 10–13, and `commit-list` sorts by each. A commit with one render and
+  thousands of bailouts was invisible before. The method, reading visited work
+  from fiber identity instead of render flags, comes from Mark Erikson's React
+  update cost model in
+  [reduxjs/react-redux-benchmarks](https://github.com/reduxjs/react-redux-benchmarks/tree/master/costmodel).
+  Report version 11.
 
 - Packs can be scoped to pages with `matches: [{ origin?, path? }]`, where
   `origin` is exact and `path` is a regular expression tested against the
