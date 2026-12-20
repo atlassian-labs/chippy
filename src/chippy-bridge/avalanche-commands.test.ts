@@ -86,8 +86,8 @@ function makeApi(overrides: Partial<AvalancheApi> = {}): AvalancheApi {
 // ─── tupleToStats ─────────────────────────────────────────────────────────
 
 describe('tupleToStats', () => {
-  it('maps 10-tuple to named stats including unmount metrics', () => {
-    expect(tupleToStats([10, 1, 0, 5, 2, 0, 1, 3, 4, 2])).toEqual({
+  it('maps the 14-tuple to named stats including unmount and fiber work metrics', () => {
+    expect(tupleToStats([10, 1, 0, 5, 2, 0, 1, 3, 4, 2, 220, 200, 3, 1])).toEqual({
       collateral: 10,
       sources: 1,
       restarts: 0,
@@ -98,6 +98,10 @@ describe('tupleToStats', () => {
       contextUpdates: 3,
       unmountedComponents: 4,
       unmountedSubtrees: 2,
+      visitedFibers: 220,
+      bailouts: 200,
+      visitedHostFibers: 3,
+      hostUpdates: 1,
     });
   });
   it('coerces missing slots to 0', () => {
@@ -112,7 +116,8 @@ describe('tupleToStats', () => {
     expect(UPSTREAM_COMMIT_STAT_KEYS).toContain('contextUpdates');
     expect(UPSTREAM_COMMIT_STAT_KEYS).toContain('unmountedComponents');
     expect(UPSTREAM_COMMIT_STAT_KEYS).toContain('unmountedSubtrees');
-    expect(UPSTREAM_COMMIT_STAT_KEYS.length).toBe(10);
+    expect(UPSTREAM_COMMIT_STAT_KEYS).toContain('bailouts');
+    expect(UPSTREAM_COMMIT_STAT_KEYS.length).toBe(14);
   });
 });
 
@@ -446,6 +451,18 @@ describe('evalAvalanche', () => {
     const r = evalAvalanche({ action: 'commit-list', by: 'sources' }, makeApi(), null);
     const rows = r.rows as Array<{ commitId: number; sourceCount: number }>;
     expect(rows[0].sourceCount).toBe(2); // commit 0 has 2 sources
+  });
+
+  it('commit-list: sorts by bailouts and carries the fiber work stats', () => {
+    const report = makeApi().report() as any;
+    report.commitStats = {
+      '0': [10, 1, 0, 5, 2, 0, 1, 3, 4, 2, 30, 4, 6, 1],
+      '1': [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 2003, 2000, 2, 1],
+    };
+    const api = makeApi({ report: () => report });
+    const rows = evalAvalanche({ action: 'commit-list', by: 'bailouts' }, api, null).rows as Array<{ commitId: number; stat: Record<string, number> }>;
+    expect(rows.map((row) => row.commitId)).toEqual([1, 0]);
+    expect(rows[0].stat).toMatchObject({ performedWork: 1, visitedFibers: 2003, bailouts: 2000, visitedHostFibers: 2, hostUpdates: 1 });
   });
 
   it('commit-list: reports ticks per commit and sorts by them, unknown counts last', () => {

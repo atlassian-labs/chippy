@@ -3,6 +3,7 @@ import { serializeReport } from './report-serializer';
 import type { OwnWorkSpan } from './own-work';
 import type {
   CommitInteractionActionDTO,
+  CommitStatsDTO,
   CommitTimingDTO,
   NetworkRequestDTO,
   CommitMetricsDeltaDTO,
@@ -375,9 +376,7 @@ describe('serializeReport — DTO field parity', () => {
   });
 
   it('preserves commitStats as Record passthrough', () => {
-    const stats: [number, number, number, number, number, number, number, number, number, number] = [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-    ];
+    const stats: CommitStatsDTO = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
     const dto = serializeReport({
       meta: makeMeta(),
       sources: [],
@@ -411,7 +410,7 @@ describe('serializeReport — DTO field parity', () => {
         sourceId: 's', depth: 0, causedUpdates: 1,
         collateralUpdates: 2, maxCollateralUpdates: 3, maxPenetrationDepth: 1,
       }],
-      commitStats: { 0: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+      commitStats: { 0: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
       sourcesByCommit: { 0: [{ sourceId: 's', depth: 0, collateral: 1, rank: 1, sourceIndex: 0 }] },
       suspenseByCommit: { 0: [{ depth: 0, entered: true, left: false }] },
       interactionsByCommit: { 0: [makeAction(1)] },
