@@ -2,14 +2,16 @@
 // react-dom's development build with counters added to two functions:
 //   beginWork                      runs once for every fiber a render processes
 //   bailoutOnAlreadyFinishedWork   runs for every fiber that skips its render
-// Those counts are the ground truth; countFiberWork reads only the committed
-// fiber tree. The function names are those of react-dom 18.3.1, and the test
+// Those counts are the ground truth. Two counters read only the committed
+// fiber tree and must both match them: countFiberWork (child pointers) and a
+// port of Mark Erikson's identity-set counter (react-redux-benchmarks,
+// costmodel/app/countHook.js). The function names are those of react-dom 18.3.1, and the test
 // fails loudly if a React upgrade renames them.
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { countFiberWork, type FiberWork } from './fiber-work';
-import { isComponentFiber, type Fiber } from './internals';
+import { isComponentFiber, PerformedWork, type Fiber } from './internals';
 
 vi.hoisted(() => {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = false;
@@ -71,12 +73,44 @@ const { createRoot } = require('react-dom/client') as typeof import('react-dom/c
 void createRoot; // the stock client entry is not used: it would load a second, uncounted react-dom
 const h = React.createElement;
 
-type Commit = { loop: LoopCounts; tree: FiberWork };
+/**
+ * Mark Erikson's method: a fiber that was not in the previous committed tree
+ * was visited. A visited component without PerformedWork bailed out, except a
+ * memo wrapper whose child is new: it passed the work through.
+ */
+function createIdentitySetCounter() {
+  const previous = new Set<Fiber>();
+  return (root: Fiber): LoopCounts => {
+    const visited = new Set<Fiber>();
+    const stack = [root];
+    while (stack.length) {
+      const fiber = stack.pop()!;
+      if (previous.has(fiber)) continue;
+      if (fiber.alternate) previous.delete(fiber.alternate);
+      previous.add(fiber);
+      visited.add(fiber);
+      for (let child = fiber.child; child; child = child.sibling) stack.push(child);
+    }
+    const counts: LoopCounts = { visited: visited.size, bailouts: 0, hostVisited: 0 };
+    for (const fiber of visited) {
+      if (HOST_TAGS.has(fiber.tag)) counts.hostVisited++;
+      if (!isComponentFiber(fiber.tag)) continue;
+      // eslint-disable-next-line no-bitwise
+      if ((fiber.flags & PerformedWork) !== 0) continue;
+      if (fiber.tag === MEMO_COMPONENT && fiber.child && visited.has(fiber.child)) continue;
+      counts.bailouts++;
+    }
+    return counts;
+  };
+}
+
+type Commit = { loop: LoopCounts; tree: FiberWork; identitySet: LoopCounts };
 
 function mount(element: React.ReactElement) {
   const commits: Commit[] = [];
+  const identitySet = createIdentitySetCounter();
   (globalThis as any).__REACT_DEVTOOLS_GLOBAL_HOOK__.onCommitFiberRoot = (_id: number, root: { current: Fiber }) => {
-    commits.push({ loop: { ...loop }, tree: countFiberWork(root.current) });
+    commits.push({ loop: { ...loop }, tree: countFiberWork(root.current), identitySet: identitySet(root.current) });
     loop.visited = 0; loop.bailouts = 0; loop.hostVisited = 0;
   };
   loop.visited = 0; loop.bailouts = 0; loop.hostVisited = 0;
@@ -90,6 +124,7 @@ function expectAgreement(commit: Commit) {
   expect(commit.tree.visited).toBe(commit.loop.visited);
   expect(commit.tree.bailouts).toBe(commit.loop.bailouts);
   expect(commit.tree.hostVisited).toBe(commit.loop.hostVisited);
+  expect(commit.identitySet).toEqual(commit.loop);
 }
 
 function createStore(size: number) {
@@ -102,7 +137,7 @@ function createStore(size: number) {
   };
 }
 
-describe('countFiberWork against the React work loop', () => {
+describe('countFiberWork and the identity-set counter against the React work loop', () => {
   it('agrees on a one-row store update in a flat list', () => {
     const N = 300;
     const store = createStore(N);
