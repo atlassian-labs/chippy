@@ -183,7 +183,12 @@ describe.each(renderers)('countFiberWork and the identity-set counter against th
     app.update(() => store.bump(10));
     app.update(() => { store.bump(11); store.bump(12); });
     for (const commit of app.commits) expectAgreement(commit);
-    expect(app.commits.at(-1)!.loop.bailouts).toBe(N - 1); // List + all rows but 11 and 12
+    // React's own counts, the same on React 18 and 19.
+    expect(app.commits.map((c) => c.loop)).toEqual([
+      { visited: 1203, bailouts: 0, hostVisited: 601 }, // mount
+      { visited: 306, bailouts: N, hostVisited: 3 }, // row 10: List + 299 rows bail out
+      { visited: 309, bailouts: N - 1, hostVisited: 5 }, // rows 11 and 12
+    ]);
     app.unmount();
   });
 
@@ -215,8 +220,16 @@ describe.each(renderers)('countFiberWork and the identity-set counter against th
     app.update(() => (globalThis as any).__bumpCounter());
     app.update(() => set({ n: 1, theme: 'dark', shown: false }));
     app.update(() => set({ n: 2, theme: 'dark', shown: true }));
-    expect(app.commits.length).toBe(6);
     for (const commit of app.commits) expectAgreement(commit);
+    // React's own counts, the same on React 18 and 19.
+    expect(app.commits.map((c) => c.loop)).toEqual([
+      { visited: 56, bailouts: 0, hostVisited: 26 }, // mount
+      { visited: 51, bailouts: 3, hostVisited: 23 }, // n changes
+      { visited: 50, bailouts: 3, hostVisited: 23 }, // theme changes
+      { visited: 11, bailouts: 4, hostVisited: 3 }, // Counter's own state
+      { visited: 8, bailouts: 4, hostVisited: 1 }, // list unmounts
+      { visited: 51, bailouts: 3, hostVisited: 23 }, // list remounts, n changes
+    ]);
     app.unmount();
   });
 });
