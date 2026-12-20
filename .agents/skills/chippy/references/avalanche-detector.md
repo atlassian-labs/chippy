@@ -35,6 +35,10 @@ Mode promotes from `devtools` → `adapter:<id>` the first time the adapter's co
 | 7 | `contextUpdates` | ✅ | ✅ |
 | 8 | `unmountedComponents` | ✅ | ✅ |
 | 9 | `unmountedSubtrees` | ✅ | ✅ |
+| 10 | `visitedFibers` | ✅ | ✅ |
+| 11 | `bailouts` | ✅ | ✅ |
+| 12 | `visitedHostFibers` | ✅ | ✅ |
+| 13 | `hostUpdates` | ✅ | ✅ |
 | — | `metricsByCommit` | ✅ present | ❌ omitted |
 
 To disambiguate "zero restarts measured" from "restarts not measurable in this mode", consult `report.meta.dataAvailability.restarts` (and `.metricsByCommit`). When `false`, treat that field as missing data, not as a real zero.
@@ -130,7 +134,7 @@ Ranks commits. Rows are intentionally compact. If an event/action breadcrumb is 
 
 Valid sort keys (live and offline):
 ```text
-collateral sources restarts performedWork effects memos callbacks contextUpdates unmountedComponents unmountedSubtrees ticks network
+collateral sources restarts performedWork effects memos callbacks contextUpdates unmountedComponents unmountedSubtrees visitedFibers bailouts visitedHostFibers hostUpdates ticks network
 ```
 
 Each row also carries `ticks`, the render slices React ran for that commit (see [Render ticks](#render-ticks)). `by ticks` ranks time-sliced and repeated renders first; commits with unknown ticks (`null`) sort last. Each row also carries `network: {landedBefore, startedAfter, startedDuringRender}` request counts (see [`avalanche-network`](#avalanche-network-clientid-top-by-match-initiators-windowms)); `by network` ranks commits by `landedBefore`.
@@ -486,7 +490,13 @@ Network requests use the same clock. Avalanche records them from Resource Timing
 [7] contextUpdates
 [8] unmountedComponents
 [9] unmountedSubtrees
+[10] visitedFibers
+[11] bailouts
+[12] visitedHostFibers
+[13] hostUpdates
 ```
+
+Reports before version 11 have no positions 10–13; readers show them as 0, which there means not measured.
 
 Unmount reading:
 - `unmountedComponents` = total component fibers torn down in that commit
@@ -708,6 +718,12 @@ before/after diff   → whether the same waste disappeared
 | `memos` | Memo dependency churn/amplifier signal |
 | `callbacks` | Callback dependency churn/amplifier signal |
 | `contextUpdates` | Context provider changes associated with the commit |
+| `visitedFibers` | Every fiber React processed in that render: rendered, bailed out, host, and internal |
+| `bailouts` | Components React visited without re-rendering: memo rows with equal props, siblings of the one row a store update touched |
+| `visitedHostFibers` | DOM element and text fibers React visited |
+| `hostUpdates` | Host fibers React flagged for a DOM update; React 19 flags any host whose props object changed, so this is not visible change (use `dom-diff` for that) |
+
+React visits more than it renders. Bailouts are cheap one at a time, but they scale with the number of siblings React walks: one row changing in a flat list of N memo rows costs about N bailouts per update, so updating every row one at a time is O(N²) even with no wasted render. Read `bailouts` next to `performedWork`: a commit with few renders and many bailouts is a reconciliation-cost problem, which memoization alone does not fix; the fix is fewer subscribers, a narrower subtree, or virtualization. Counts cover committed work only; render work React discarded is in `restarts`.
 
 Pattern reads:
 
@@ -729,6 +745,9 @@ high mount work during interaction
 
 high domWorkCount
 → host tree work happened; not just harmless component function calls
+
+low performedWork + high bailouts
+→ reconciliation cost: React walked many unchanged components; grows with list size, not with renders
 ```
 
 ### Reconciliation checks

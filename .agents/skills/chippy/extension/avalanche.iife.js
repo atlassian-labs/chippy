@@ -2096,8 +2096,8 @@ this.__AVALANCHE__ = (function() {
     const metricsAvailable = metricsAdapter !== null && hasMetricsData;
     const renderTicks = (detectorConfig == null ? void 0 : detectorConfig.renderTicks) ?? { available: false, sources: [], reason: "detector not installed" };
     const meta = {
-      version: 10,
-      // v10: consoleEntries + meta.console; v9: perfEntries + meta.perf; v8: networkRequests + meta.network; v7: meta.timeOrigin, absolute commit and action timestamps
+      version: 11,
+      // v11: commitStats[10..13] visited fibers, bailouts, visited host fibers, host updates; v10: consoleEntries + meta.console; v9: perfEntries + meta.perf; v8: networkRequests + meta.network; v7: meta.timeOrigin, absolute commit and action timestamps
       timeOrigin: performance.timeOrigin,
       commits: state2.commits,
       config: {
@@ -5010,6 +5010,30 @@ this.__AVALANCHE__ = (function() {
       return diff;
     };
   }
+  const MEMO_COMPONENT = 14;
+  const HOST_TAGS$2 = /* @__PURE__ */ new Set([5, 6, 26, 27]);
+  function childrenVisited(fiber) {
+    return !fiber.alternate || fiber.child !== fiber.alternate.child;
+  }
+  function countFiberWork(root) {
+    const work = { visited: 0, bailouts: 0, hostVisited: 0, hostUpdates: 0 };
+    const stack = [root];
+    while (stack.length > 0) {
+      const fiber = stack.pop();
+      const descend = childrenVisited(fiber);
+      work.visited++;
+      if (isComponentFiber$1(fiber.tag)) {
+        const rendered = (fiber.flags & PerformedWork) !== 0;
+        if (!rendered && !(fiber.tag === MEMO_COMPONENT && descend && fiber.child)) work.bailouts++;
+      } else if (HOST_TAGS$2.has(fiber.tag)) {
+        work.hostVisited++;
+        if (fiber.alternate && (fiber.flags & Update) !== 0) work.hostUpdates++;
+      }
+      if (!descend) continue;
+      for (let child = fiber.child; child; child = child.sibling) stack.push(child);
+    }
+    return work;
+  }
   var __defProp$1 = Object.defineProperty;
   var __defNormalProp$1 = (obj, key, value) => key in obj ? __defProp$1(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
   var __publicField$1 = (obj, key, value) => __defNormalProp$1(obj, typeof key !== "symbol" ? key + "" : key, value);
@@ -5754,6 +5778,7 @@ this.__AVALANCHE__ = (function() {
       if (perCommit.rendered.length > 0) {
         renderedEvidence.add(state2.commits, perCommit.rendered);
       }
+      const work = countFiberWork(rootFiber);
       state2.commitStats[state2.commits] = [
         perCommit.totalCollateral,
         perCommit.selfUpdated.size,
@@ -5767,7 +5792,11 @@ this.__AVALANCHE__ = (function() {
         perCommit.callbackCount,
         perCommit.contextUpdates,
         perCommit.unmountedComponents,
-        perCommit.unmountedSubtrees
+        perCommit.unmountedSubtrees,
+        work.visited,
+        work.bailouts,
+        work.hostVisited,
+        work.hostUpdates
       ];
       if (perCommit.unmountSamples && perCommit.unmountSamples.length > 0) {
         state2.unmountsByCommit[state2.commits] = perCommit.unmountSamples;
@@ -9274,7 +9303,11 @@ this.__AVALANCHE__ = (function() {
     "callbacks",
     "contextUpdates",
     "unmountedComponents",
-    "unmountedSubtrees"
+    "unmountedSubtrees",
+    "visitedFibers",
+    "bailouts",
+    "visitedHostFibers",
+    "hostUpdates"
   ];
   function tupleToStats(tuple) {
     if (!Array.isArray(tuple)) return null;
