@@ -79,7 +79,7 @@ export function createStabilityCheck({ flushSync, source = connectReactDevTools(
 
   const record = (recording: Recording, root: FiberRoot) => {
     if (recording.anchor && root !== recording.anchor.root) return;
-    for (const render of recording.recorder.record(root)) {
+    for (const render of recording.recorder.recordCommit(root)) {
       recording.rendered.add(render.name);
       for (const churn of render.churn) recording.events.push(toUpdateEvent(churn, render));
     }

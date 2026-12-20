@@ -54,7 +54,7 @@ export {
   readScheduledLane,
   rerenderScope,
 } from './rerender';
-export { type Scope, walkScope } from './scope';
+export { type Scope, type WalkOptions, walkScope } from './scope';
 export {
   type StabilityAnchor,
   type StabilityCheckConfig,

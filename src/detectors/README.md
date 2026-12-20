@@ -9,7 +9,7 @@ from them and doubles as the reference example. User documentation is in
 | --- | --- |
 | `devtools-hook.ts` | Installs a minimal DevTools hook when absent and turns it into a commit source with `roots`, `isConnected`, and `observe`. |
 | `fiber.ts` | Fiber and hook shapes, tags, naming, ownership, component matching, traversal. |
-| `scope.ts` | `walkScope`: covered function components under `anchor`, `tree`, `focus`, and `stop`. |
+| `scope.ts` | `walkScope`: covered function components under `anchor`, `tree`, `focus`, and `stop`; `reconciledOnly` prunes subtrees the commit reused. |
 | `hooks.ts` | Hook classification, snapshots, dependency diffs, and churn between two renders. |
 | `recorder.ts` | Per-fiber snapshot memory that turns commits into rendered components with churn. |
 | `rerender.ts` | Lane-based forced re-renders that work with production React. |
@@ -28,3 +28,7 @@ from them and doubles as the reference example. User documentation is in
   of existing handlers only while observed, and leaves a pass-through when
   another tool chained on top.
 - **A check that checks nothing is an error**, not `stable`.
+- **Per-commit cost follows React's work, not the tree size.** Observers walk
+  with `reconciledOnly` (React keeps `child === alternate.child` for a reused
+  subtree) and the churn loop allocates only for reported churn.
+  `overhead.experiment.test.ts` measures both against a bare counter observer.

@@ -130,6 +130,24 @@ describe('component matching and scope', () => {
     walkScope({ current: host }, { anchor: panel }, f => anchored.push((f.elementType as any).name));
     expect(anchored).toEqual(['Item']);
   });
+
+  it('with reconciledOnly, visits reused fibers but not their children', () => {
+    const named = (name: string) => { const type = () => null; Object.defineProperty(type, 'name', { value: name }); return type; };
+    const make = (name: string) => fiber({ elementType: named(name), memoizedState: hooks([1, null]) });
+    const [app, reused, hidden, rendered, leaf] = ['App', 'Reused', 'Hidden', 'Rendered', 'Leaf'].map(make);
+    const host = fiber({ tag: 3 });
+    link(host, app);
+    link(app, reused, rendered);
+    link(reused, hidden);
+    link(rendered, leaf);
+    // Reused bailed out: its alternate holds the same child list. Rendered reconciled a new one.
+    reused.alternate = fiber({ child: hidden });
+    rendered.alternate = fiber({ child: fiber() });
+    leaf.alternate = fiber();
+    const visited: string[] = [];
+    walkScope({ current: host }, {}, f => visited.push((f.elementType as any).name), { reconciledOnly: true });
+    expect(visited.sort()).toEqual(['App', 'Leaf', 'Rendered', 'Reused']);
+  });
 });
 
 describe('lane marking', () => {

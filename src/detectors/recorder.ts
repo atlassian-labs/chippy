@@ -25,8 +25,16 @@ export type RecordedRender = {
 export type HookRecorder = {
   /** Snapshots covered fibers in `root` without reporting them. */
   baseline: (root: FiberRoot) => void;
-  /** Snapshots covered fibers in `root` that rendered since their last snapshot and reports them. */
+  /**
+   * Snapshots covered fibers in `root` that rendered since their last snapshot
+   * and reports them. Walks the whole root, so it can be called at any time.
+   */
   record: (root: FiberRoot) => RecordedRender[];
+  /**
+   * Like `record`, but walks only the subtrees this commit reconciled. Call it
+   * from `onCommit` for every commit of `root`; a skipped commit's renders are missed.
+   */
+  recordCommit: (root: FiberRoot) => RecordedRender[];
   /** Whether the recorder has a snapshot of this fiber. */
   has: (fiber: Fiber) => boolean;
   /** Whether a component name is left out by `ignore`. */
@@ -40,7 +48,7 @@ export function createHookRecorder(options: HookRecorderOptions = {}): HookRecor
   let seen = new WeakMap<Fiber, HookSnapshot>();
   const ignores = (name: string) => ignore.some(matcher => matchesName(matcher, name));
 
-  const visit = (root: FiberRoot, report: boolean): RecordedRender[] => {
+  const visit = (root: FiberRoot, report: boolean, reconciledOnly = false): RecordedRender[] => {
     const renders: RecordedRender[] = [];
     walkScope(root, scope, (fiber, owner) => {
       // React keeps two copies of each fiber and alternates between them.
@@ -55,13 +63,14 @@ export function createHookRecorder(options: HookRecorderOptions = {}): HookRecor
         fiber, owner, name, mounted: !previous,
         churn: previous ? findHookChurn(previous, fiber, churnOptions) : [],
       });
-    });
+    }, { reconciledOnly });
     return renders;
   };
 
   return {
     baseline: root => { visit(root, false); },
     record: root => visit(root, true),
+    recordCommit: root => visit(root, true, true),
     has: fiber => seen.has(fiber),
     ignores,
     reset: () => { seen = new WeakMap(); },

@@ -178,40 +178,62 @@ export type HookChurnOptions = {
 // `useSyncExternalStoreWithSelector` takes the selector and equality function at these positions.
 const SELECTOR_ONLY_DEPS = new Set(['2', '3']);
 
+type EffectState = { tag: number; create: unknown; deps: Deps };
+
+// Allocation-free readers for the churn loop, which runs for every hook of every rendered component.
+const asEffect = (state: unknown): EffectState | null =>
+  typeof state === 'object' && state !== null &&
+  'tag' in state && typeof state.tag === 'number' &&
+  'create' in state && 'deps' in state && isDeps(state.deps)
+    ? (state as EffectState)
+    : null;
+
+const asMemo = (state: unknown): readonly [unknown, Deps] | null =>
+  Array.isArray(state) && state.length === 2 && isDeps(state[1]) ? (state as [unknown, Deps]) : null;
+
+const depsChanged = (next: ReadonlyArray<unknown>, prev: ReadonlyArray<unknown>): boolean => {
+  for (let index = 0; index < next.length; index += 1) if (!Object.is(next[index], prev[index])) return true;
+  return false;
+};
+
 /**
  * Compares a rendered fiber's hooks with an earlier snapshot of the same
  * component. Reports passive effects and memoized values whose dependencies
- * changed, plus `useSyncExternalStore` values that changed.
+ * changed, plus `useSyncExternalStore` values that changed. Costs O(hooks) and
+ * allocates only for reported churn.
  */
 export function findHookChurn(previous: HookSnapshot, fiber: Fiber, options: HookChurnOptions = {}): HookChurn[] {
   const churn: HookChurn[] = [];
   let hook = getFirstHook(fiber);
   for (let hookIndex = 0; hook && hookIndex < previous.states.length; hookIndex += 1, hook = hook.next) {
     const prevState = previous.states[hookIndex];
-    const current = describeHook(hook);
-    if (current.kind === 'syncExternalStore') {
-      if (!Object.is(prevState, current.value)) {
-        churn.push({ type: 'syncExternalStore', hookIndex, snapshot: { prev: prevState, next: current.value } });
+    const state = hook.memoizedState;
+    // React keeps the same state object for a memo with equal deps and for unchanged state.
+    if (state === prevState) continue;
+    const queue = hook.queue;
+    if (typeof queue === 'object' && queue !== null) {
+      if ('getSnapshot' in queue && !Object.is(prevState, state)) {
+        churn.push({ type: 'syncExternalStore', hookIndex, snapshot: { prev: prevState, next: state } });
       }
       continue;
     }
-    const comparedEffect = current.kind === 'effect' && (current.passive || options.layoutEffects);
-    if (current.kind !== 'memo' && !comparedEffect) continue;
-    if (current.kind !== 'memo' && current.kind !== 'effect') continue;
-    const before = describeHookState(prevState, hook.queue);
-    const prev = before.kind === current.kind ? before.deps : null;
-    if (!current.deps || !prev) continue;
-    const diff = diffDeps(current.deps, prev);
-    const changed = Object.keys(diff);
-    if (changed.length === 0) continue;
-    const deps = { current: current.deps, prev, diff };
-    if (current.kind === 'memo') {
-      if (!options.selectorMemos && changed.every(index => SELECTOR_ONLY_DEPS.has(index)) && isSelectorMemo(hook)) continue;
-      churn.push({ type: typeof current.value === 'function' ? 'callback' : 'memo', hookIndex, callback: current.value, deps });
-    } else {
-      churn.push({ type: 'do-effect', hookIndex, callback: current.callback, deps });
-      if (isEffectScheduled(fiber, current.effect)) churn.push({ type: 'effect', hookIndex, callback: current.callback, deps });
+    const effect = asEffect(state);
+    if (effect) {
+      if ((effect.tag & HOOK_FLAG.Passive) === 0 && !options.layoutEffects) continue;
+      const prev = asEffect(prevState)?.deps;
+      if (!effect.deps || !prev || !depsChanged(effect.deps, prev)) continue;
+      const deps = { current: effect.deps, prev, diff: diffDeps(effect.deps, prev) };
+      churn.push({ type: 'do-effect', hookIndex, callback: effect.create, deps });
+      if (isEffectScheduled(fiber, effect)) churn.push({ type: 'effect', hookIndex, callback: effect.create, deps });
+      continue;
     }
+    const memo = asMemo(state);
+    const prev = memo && asMemo(prevState)?.[1];
+    if (!memo || !memo[1] || !prev || !depsChanged(memo[1], prev)) continue;
+    const diff = diffDeps(memo[1], prev);
+    if (!options.selectorMemos && Object.keys(diff).every(index => SELECTOR_ONLY_DEPS.has(index)) && isSelectorMemo(hook)) continue;
+    const deps = { current: memo[1], prev, diff };
+    churn.push({ type: typeof memo[0] === 'function' ? 'callback' : 'memo', hookIndex, callback: memo[0], deps });
   }
   return churn;
 }

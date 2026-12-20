@@ -74,8 +74,8 @@ call `installReactDevToolsHook()`) before React DOM evaluates.
 | Piece | What it does |
 | --- | --- |
 | `connectReactDevTools()` | A commit source: `roots()`, `isConnected()`, and `observe({ onCommit, onUnmount })`. Chains in front of existing hook handlers only while observed. |
-| `walkScope(root, scope, visit)` | Visits committed, visible function components with hooks, narrowed by `anchor`, `tree`, `focus`, and `stop`. |
-| `createHookRecorder(options)` | Remembers each covered fiber's hook snapshot and, per commit, reports the components that rendered and the hooks that churned. |
+| `walkScope(root, scope, visit, { reconciledOnly })` | Visits committed, visible function components with hooks, narrowed by `anchor`, `tree`, `focus`, and `stop`. `reconciledOnly` skips subtrees the latest commit did not reconcile. |
+| `createHookRecorder(options)` | Remembers each covered fiber's hook snapshot and reports the components that rendered and the hooks that churned: `recordCommit(root)` from `onCommit`, or `record(root)` at any other time. |
 | `findHookChurn`, `snapshotHooks`, `describeHook`, `diffDeps` | Classify hooks and compare two renders of one component: `memo`, `callback`, `do-effect` (dependencies changed), `effect` (React will run it), `syncExternalStore`. |
 | `rerenderScope`, `readScheduledLane`, `markFiberForRender` | Re-render covered components once with equal inputs, without DevTools `scheduleUpdate`, so it works with production React. |
 | `getFiberName`, `getOwnerFiber`, `matchesComponent`, `findHookOwner`, `forEachFiber` | Fiber naming, ownership, matching, and traversal helpers. |
@@ -91,13 +91,20 @@ const rebuilt = new Map();
 source.roots().forEach(root => recorder.baseline(root));
 const stop = source.observe({
   onCommit(root) {
-    for (const render of recorder.record(root)) {
+    for (const render of recorder.recordCommit(root)) {
       const memos = render.churn.filter(churn => churn.type === 'memo').length;
       if (memos) rebuilt.set(render.name, (rebuilt.get(render.name) ?? 0) + memos);
     }
   },
 });
 ```
+
+Nothing runs while no observer is attached: the source unhooks its handlers
+when the last observer leaves. While observed, `recordCommit` costs time in
+proportion to the components the commit rendered and their siblings, not to
+the size of the tree. It compares with the previous commit, so call it for
+every commit of the root. `record` walks the whole root and is safe to call at
+any time.
 
 ### Stability check
 

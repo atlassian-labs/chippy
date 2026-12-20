@@ -196,4 +196,47 @@ describe.each(variants.map(([name]) => name))('%s', (name) => {
     stop();
     expect(Object.fromEntries(rebuilt)).toEqual({ ChurningHooks: 2 });
   });
+
+  it('recordCommit reports the same renders as a full walk', () => {
+    const { h, mount, detectors, flushSync, React, components: c } = load(name);
+    const source = detectors.connectReactDevTools();
+    const full = detectors.createHookRecorder();
+    const pruned = detectors.createHookRecorder();
+    const renders = { full: [] as string[], pruned: [] as string[] };
+    const Theme = React.createContext(0);
+    let setTheme: (value: number) => void = () => {};
+    let bumpDeep: () => void = () => {};
+    function Consumer() { React.useContext(Theme); return h(c.ChurningHooks); }
+    function Deep() {
+      const [, setCount] = React.useState(0);
+      bumpDeep = () => setCount((n: number) => n + 1);
+      return h(c.StableHooks, { value: 1 });
+    }
+    // Memo bails out on context and deep updates, so only the path down to them reconciles.
+    const Frozen = React.memo(function Frozen() { return h('div', null, h(Consumer), h('section', null, h(Deep)), h(c.StableHooks, { value: 2 })); });
+    function App() {
+      const [theme, set] = React.useState(0);
+      setTheme = set;
+      return h(Theme.Provider, { value: theme }, h(Frozen), h(c.StableHooks, { value: 3 }));
+    }
+    mount(h(App));
+    for (const root of source.roots()) { full.baseline(root); pruned.baseline(root); }
+    const stop = source.observe({
+      onCommit: (root: any) => {
+        renders.full.push(full.record(root).map((r: any) => r.name).sort().join());
+        renders.pruned.push(pruned.recordCommit(root).map((r: any) => r.name).sort().join());
+      },
+    });
+    flushSync(() => setTheme(1));
+    flushSync(() => bumpDeep());
+    flushSync(() => { setTheme(2); bumpDeep(); });
+    stop();
+    expect(renders.pruned).toEqual(renders.full);
+    // useContext keeps no hook state, so Consumer itself is not a covered component.
+    expect(renders.full).toEqual([
+      'App,ChurningHooks,StableHooks',
+      'Deep,StableHooks',
+      'App,ChurningHooks,Deep,StableHooks,StableHooks',
+    ]);
+  });
 });
