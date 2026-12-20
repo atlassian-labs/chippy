@@ -159,7 +159,7 @@ export interface AmplifierSource {
 }
 
 /**
- * Commit stats tuple: [collateral, sources, restarts, performedWork, effects, memos, callbacks, contextUpdates, unmountedComponents, unmountedSubtrees]
+ * Commit stats tuple: [collateral, sources, restarts, performedWork, effects, memos, callbacks, contextUpdates, unmountedComponents, unmountedSubtrees, visitedFibers, bailouts, visitedHostFibers, hostUpdates]
  * Use these numbers to find which commits to investigate in DevTools.
  * - collateral: components re-rendered as victims
  * - sources: components that initiated updates (update sources)
@@ -169,6 +169,10 @@ export interface AmplifierSource {
  * - contextUpdates: number of Context Providers whose value changed this commit
  * - unmountedComponents: total component fibers unmounted this commit
  * - unmountedSubtrees: number of distinct unmount "branch starts" (topmost deleted components)
+ * - visitedFibers: fibers React processed this render, rendered or not (see fiber-work.ts)
+ * - bailouts: component fibers React visited without re-rendering them
+ * - visitedHostFibers: host element and text fibers React visited
+ * - hostUpdates: host fibers React flagged for a DOM update
  */
 export type CommitStats = [
   collateral: number,
@@ -181,6 +185,10 @@ export type CommitStats = [
   contextUpdates: number,
   unmountedComponents: number,
   unmountedSubtrees: number,
+  visitedFibers: number,
+  bailouts: number,
+  visitedHostFibers: number,
+  hostUpdates: number,
 ];
 
 /**
@@ -198,6 +206,10 @@ export const commitStatsKeys = {
   contextUpdates: 7,
   unmountedComponents: 8,
   unmountedSubtrees: 9,
+  visitedFibers: 10,
+  bailouts: 11,
+  visitedHostFibers: 12,
+  hostUpdates: 13,
 } as const;
 
 /**
@@ -1139,7 +1151,7 @@ export function buildReport(
   const renderTicks: RenderTickStatus = detectorConfig?.renderTicks
     ?? { available: false, sources: [], reason: 'detector not installed' };
   const meta: ReportMeta = {
-    version: 10, // v10: consoleEntries + meta.console; v9: perfEntries + meta.perf; v8: networkRequests + meta.network; v7: meta.timeOrigin, absolute commit and action timestamps
+    version: 11, // v11: commitStats[10..13] visited fibers, bailouts, visited host fibers, host updates; v10: consoleEntries + meta.console; v9: perfEntries + meta.perf; v8: networkRequests + meta.network; v7: meta.timeOrigin, absolute commit and action timestamps
     timeOrigin: performance.timeOrigin,
     commits: state.commits,
     config: {

@@ -114,7 +114,7 @@ For one page under two conditions (a flag, a build, the React Compiler), compare
 
 ### Commit selectors
 
-`avalanche-commit-list` live `by` values are `collateral`, `sources`, `restarts`, `performedWork`, `effects`, `memos`, `callbacks`, `contextUpdates`, `unmountedComponents`, `unmountedSubtrees`, and `ticks`.
+`avalanche-commit-list` live `by` values are `collateral`, `sources`, `restarts`, `performedWork`, `effects`, `memos`, `callbacks`, `contextUpdates`, `unmountedComponents`, `unmountedSubtrees`, `visitedFibers`, `bailouts`, `visitedHostFibers`, `hostUpdates`, and `ticks`.
 
 `avalanche-commit-peek` live `include` values are `stats`, `sources`, `timing`, `metrics`, `unmounts`, `actions`, and `rendered`. `rendered` works in every mode; `trasherCounts` in it need `full` or `amplifiers`. `timing` returns `startTime` and `endTime` on the page's `performance.now()` clock, plus `timeSinceLastCommit`, `detectorOverhead`, `ticks` (render slices since the previous commit, `null` when not measurable), and `render` (slice detail).
 

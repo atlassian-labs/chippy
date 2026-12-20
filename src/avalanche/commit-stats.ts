@@ -14,6 +14,10 @@ export const UPSTREAM_COMMIT_STAT_KEYS = [
   'contextUpdates',
   'unmountedComponents',
   'unmountedSubtrees',
+  'visitedFibers',
+  'bailouts',
+  'visitedHostFibers',
+  'hostUpdates',
 ] as const;
 
 export function tupleToStats(tuple: unknown): Record<string, number> | null {
