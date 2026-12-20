@@ -7461,7 +7461,7 @@ this.__AVALANCHE__ = (function() {
     const hooks = extensions.length ? extensions.map((extension) => extension.hooks) : pack.instructions ? [{ id: pack.id, instructions: pack.instructions }] : [];
     return { extensions, hooks, compileErrors };
   }
-  const version = "1.1.0";
+  const version = "1.2.0";
   const CHIPPY_VERSION = version;
   const PACK_SCHEMA_VERSION = 1;
   const VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
