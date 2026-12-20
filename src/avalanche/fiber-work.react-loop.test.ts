@@ -7,6 +7,7 @@
 // port of Mark Erikson's identity-set counter (react-redux-benchmarks,
 // costmodel/app/countHook.js). The function names are those of react-dom 18.3.1, and the test
 // fails loudly if a React upgrade renames them.
+import type { ReactElement } from 'react';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
@@ -106,7 +107,7 @@ function createIdentitySetCounter() {
 
 type Commit = { loop: LoopCounts; tree: FiberWork; identitySet: LoopCounts };
 
-function mount(element: React.ReactElement) {
+function mount(element: ReactElement) {
   const commits: Commit[] = [];
   const identitySet = createIdentitySetCounter();
   (globalThis as any).__REACT_DEVTOOLS_GLOBAL_HOOK__.onCommitFiberRoot = (_id: number, root: { current: Fiber }) => {
