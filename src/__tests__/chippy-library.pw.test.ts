@@ -24,6 +24,12 @@ beforeAll(async () => {
 import { createAvalancheDetector, type DetectorOptions, type Report } from '@atlassian/chippy/avalanche';
 import { connectChippy, type BrowserConnection } from '@atlassian/chippy/browser';
 import '@atlassian/chippy/bootstrap';
+import { connectReactDevTools, countFiberWork, getComponentName, getOwnerFibers, walkScope, type Fiber, type FiberWork } from '@atlassian/chippy/detectors';
+const work: FiberWork[] = [];
+connectReactDevTools().observe({ onCommit: root => {
+  work.push(countFiberWork(root.current));
+  walkScope(root, { tree: 'App' }, (fiber: Fiber) => { getOwnerFibers(fiber).map(getComponentName); }, { reconciledOnly: true });
+} });
 const options: DetectorOptions = { detectionMode: 'full', historySize: 5 };
 const detector = createAvalancheDetector(options);
 const report: Report = detector.report();
@@ -39,6 +45,11 @@ void report; void connection;
     assert.equal(globalThis.__AVALANCHE__, undefined);
     assert.equal(typeof createAvalancheDetector, 'function');
     assert.equal(typeof DETECTION_LEVEL, 'object');
+    const detectors = await import('@atlassian/chippy/detectors');
+    assert.equal(globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__, undefined);
+    assert.equal(typeof detectors.connectReactDevTools, 'function');
+    assert.equal(typeof detectors.countFiberWork, 'function');
+    assert.equal(typeof detectors.replayComponentHooks, 'function');
   `], { cwd: directory });
   const preset = await import(join(directory, 'node_modules/@atlassian/chippy/lib/storybook/preset.js'));
   for (const path of [...preset.managerEntries(), ...preset.previewAnnotations()]) expect(readFileSync(path, 'utf8')).toBeTruthy();
