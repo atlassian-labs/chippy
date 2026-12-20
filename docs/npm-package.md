@@ -62,6 +62,71 @@ options explicitly for predictable capture. Other options: `ignore` (component t
 and `metricsAdapter` (defaults to the registered adapter; `null` captures through
 the DevTools hook only).
 
+## Build your own detectors
+
+`@atlassian/chippy/detectors` exports the pieces Chippy's own checks are built
+from, so you can write a detector for the question your app needs answered. It
+reads React's fiber tree and hook state through the DevTools hook; it patches
+no React API, imports nothing from React, and works with development and
+production builds of React 18 and 19. Import `@atlassian/chippy/bootstrap` (or
+call `installReactDevToolsHook()`) before React DOM evaluates.
+
+| Piece | What it does |
+| --- | --- |
+| `connectReactDevTools()` | A commit source: `roots()`, `isConnected()`, and `observe({ onCommit, onUnmount })`. Chains in front of existing hook handlers only while observed. |
+| `walkScope(root, scope, visit)` | Visits committed, visible function components with hooks, narrowed by `anchor`, `tree`, `focus`, and `stop`. |
+| `createHookRecorder(options)` | Remembers each covered fiber's hook snapshot and, per commit, reports the components that rendered and the hooks that churned. |
+| `findHookChurn`, `snapshotHooks`, `describeHook`, `diffDeps` | Classify hooks and compare two renders of one component: `memo`, `callback`, `do-effect` (dependencies changed), `effect` (React will run it), `syncExternalStore`. |
+| `rerenderScope`, `readScheduledLane`, `markFiberForRender` | Re-render covered components once with equal inputs, without DevTools `scheduleUpdate`, so it works with production React. |
+| `getFiberName`, `getOwnerFiber`, `matchesComponent`, `findHookOwner`, `forEachFiber` | Fiber naming, ownership, matching, and traversal helpers. |
+
+A detector that counts rebuilt `useMemo` values per component:
+
+```js
+import { connectReactDevTools, createHookRecorder } from '@atlassian/chippy/detectors';
+
+const source = connectReactDevTools();
+const recorder = createHookRecorder({ tree: 'Checkout', ignore: [/^Connect\(/] });
+const rebuilt = new Map();
+source.roots().forEach(root => recorder.baseline(root));
+const stop = source.observe({
+  onCommit(root) {
+    for (const render of recorder.record(root)) {
+      const memos = render.churn.filter(churn => churn.type === 'memo').length;
+      if (memos) rebuilt.set(render.name, (rebuilt.get(render.name) ?? 0) + memos);
+    }
+  },
+});
+```
+
+### Stability check
+
+`createStabilityCheck` is a complete detector built only from these pieces. It
+waits for the covered components to stop rendering (`verificationDelay`, 100 ms
+by default), re-renders each of them once with equal inputs, and reports every
+hook whose dependencies changed in that one commit. Results are `stable`,
+`unstable` (with `effects`), `running` (the page had not settled), or `error`
+(nothing was measured, for example when no component matched).
+
+To cover a function component tree, wrap it in the `StabilityRender` from
+`@atlassian/chippy/detectors/react`, which imports `react` and `react-dom`:
+
+```jsx
+import { createStabilityRender } from '@atlassian/chippy/detectors/react';
+
+const { StabilityRender, checkStability } = createStabilityRender();
+root.render(<StabilityRender><App /></StabilityRender>);
+const result = await checkStability({ focus: 'Checkout', ignoreComponents: [/^Connect\(/] });
+```
+
+The wrapper re-renders its children with new but equal props, so an inline
+object passed down churns the child that depends on it. With `focus` or `tree`,
+only the matching components re-render and no props change, so React bails out
+and reports `do-effect` without `effect`. Without a wrapper, pass react-dom's
+`flushSync` to `createStabilityCheck({ flushSync }).check()`; it covers every
+mounted root but needs a class component in each root to trigger the
+re-render.
+
 ## Connect a browser page to an agent
 
 Use this for pages the extension cannot reach, such as an embedded browser or a

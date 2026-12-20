@@ -28,6 +28,15 @@ must stay compatible with the extension version in the store.
 
 ### Added
 
+- `@atlassian/chippy/detectors`: the pieces for building your own React
+  runtime detectors. A commit source over the DevTools hook, scoped fiber
+  walks, hook classification and churn, a hook snapshot recorder, and forced
+  re-renders that work with production React 18 and 19. `createStabilityCheck`
+  is a complete detector built from them that reports `useMemo`,
+  `useCallback`, and `useEffect` dependencies that change on an equal
+  re-render. `@atlassian/chippy/detectors/react` adds a `StabilityRender`
+  wrapper. Package 1.2.0.
+
 - Packs can be scoped to pages with `matches: [{ origin?, path? }]`, where
   `origin` is exact and `path` is a regular expression tested against the
   page's path. A pack whose `matches` do not fit is not initialized and is
