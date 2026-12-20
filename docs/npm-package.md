@@ -64,75 +64,71 @@ the DevTools hook only).
 
 ## Build your own detectors
 
-`@atlassian/chippy/detectors` exports the pieces Chippy's own checks are built
-from, so you can write a detector for the question your app needs answered. It
-reads React's fiber tree and hook state through the DevTools hook; it patches
-no React API, imports nothing from React, and works with development and
-production builds of React 18 and 19. Import `@atlassian/chippy/bootstrap` (or
-call `installReactDevToolsHook()`) before React DOM evaluates.
+`@atlassian/chippy/detectors` exports the low-level helpers Chippy's own
+features are built from, so you can write the detector or inspector your app
+needs. It ships pieces, not a finished detector. Every helper works on a fiber,
+a DOM node, or a plain value; it patches no React API, imports nothing from
+React, and works with development and production builds of React 18 and 19.
+Import `@atlassian/chippy/bootstrap` (or call `installReactDevToolsHook()`)
+before React DOM evaluates.
 
-| Piece | What it does |
+| Area | Pieces |
 | --- | --- |
-| `connectReactDevTools()` | A commit source: `roots()`, `isConnected()`, and `observe({ onCommit, onUnmount })`. Chains in front of existing hook handlers only while observed. |
-| `walkScope(root, scope, visit, { reconciledOnly })` | Visits committed, visible function components with hooks, narrowed by `anchor`, `tree`, `focus`, and `stop`. `reconciledOnly` skips subtrees the latest commit did not reconcile. |
-| `createHookRecorder(options)` | Remembers each covered fiber's hook snapshot and reports the components that rendered and the hooks that churned: `recordCommit(root)` from `onCommit`, or `record(root)` at any other time. |
-| `findHookChurn`, `snapshotHooks`, `describeHook`, `diffDeps` | Classify hooks and compare two renders of one component: `memo`, `callback`, `do-effect` (dependencies changed), `effect` (React will run it), `syncExternalStore`. |
-| `rerenderScope`, `readScheduledLane`, `markFiberForRender` | Re-render covered components once with equal inputs, without DevTools `scheduleUpdate`, so it works with production React. |
-| `getFiberName`, `getOwnerFiber`, `matchesComponent`, `findHookOwner`, `forEachFiber` | Fiber naming, ownership, matching, and traversal helpers. |
+| Commit source | `connectReactDevTools()` (`roots()`, `isConnected()`, `observe({ onCommit, onUnmount })`), `installReactDevToolsHook`, `getReactRenderers`, `getScheduleUpdate`, `getDispatcherRef` |
+| Traversal | `walkScope(root, scope, visit, { reconciledOnly })`, `forEachFiber`, `forEachChild`, `firstComponentInSubtree`, `countComponentSubtree`, `findHookOwner`, `matchesComponent`, `matchesName`, `isHiddenBoundary`, `FIBER_TAG`, `FIBER_FLAG` |
+| DOM and ownership | `getFiber`, `getNearestFiber`, `getNearestComponent`, `getFiberDomNode`, `getOwnerChainFibers`, `getOwnerFibers`, `getOwnerChain`, `getReturnComponentFibers`, `getReturnComponentChain`, `collectOwnerFibers`, `describeNodeOwner` |
+| Names and sources | `getComponentName`, `getDisplayName`, `readComponentName`, `resolveComponentOrigin`, `describeComponent`, `describeFiberTarget`, `getFiberSource`, `resolveFiberSource`, `getFiberStackFrames`, `parseStackFrames`, `createCallSiteResolver` |
+| Boundaries | `collectFiberBoundaries`, `describeErrorBoundary`, `describeSuspenseBoundary`, `describeSuspenseLocation` |
+| Commit changes | `countFiberWork` (visited fibers, bailouts, host updates), `didFiberUpdate`, `didFiberSelfUpdate`, `detectHookStateChanges`, `detectHookThrashing`, `didContextValueChange`, `didSuspenseStateChange` |
+| Hooks | `snapshotHooks`, `didRenderSince`, `findHookChurn`, `describeHook`, `describeHookState`, `diffDeps`, `isEffectScheduled`, `isSelectorMemo`, `evalFiberHooks`, `replayComponentHooks`, `classifyHook` |
+| Props and state | `createPropSummarizer`, `createPropKeyDiffer`, `summarizeRebuiltProps`, `grepFiber`, `grepValue`, `captureFiberState`, `compareFiberStates` |
+| Driving components | `rerenderScope`, `readScheduledLane`, `markFiberForRender`, `findClassComponentFiber`, `forceUpdateFiber`, `createSyntheticEvent` |
+
+Every helper accepts the exported `Fiber` type, so values flow from one helper
+into another without casts.
 
 A detector that counts rebuilt `useMemo` values per component:
 
 ```js
-import { connectReactDevTools, createHookRecorder } from '@atlassian/chippy/detectors';
+import {
+  connectReactDevTools, didRenderSince, findHookChurn, getComponentName, snapshotHooks, walkScope,
+} from '@atlassian/chippy/detectors';
 
 const source = connectReactDevTools();
-const recorder = createHookRecorder({ tree: 'Checkout', ignore: [/^Connect\(/] });
+const seen = new WeakMap();
 const rebuilt = new Map();
-source.roots().forEach(root => recorder.baseline(root));
-const stop = source.observe({
-  onCommit(root) {
-    for (const render of recorder.recordCommit(root)) {
-      const memos = render.churn.filter(churn => churn.type === 'memo').length;
-      if (memos) rebuilt.set(render.name, (rebuilt.get(render.name) ?? 0) + memos);
-    }
-  },
-});
+const visit = (root, report) => walkScope(root, { tree: 'Checkout' }, fiber => {
+  const previous = seen.get(fiber) ?? (fiber.alternate && seen.get(fiber.alternate));
+  if (previous && !didRenderSince(previous, fiber)) return;
+  const snapshot = snapshotHooks(fiber);
+  seen.set(fiber, snapshot);
+  if (fiber.alternate) seen.set(fiber.alternate, snapshot);
+  if (!report || !previous) return;
+  const memos = findHookChurn(previous, fiber).filter(churn => churn.type === 'memo').length;
+  const name = getComponentName(fiber);
+  if (memos) rebuilt.set(name, (rebuilt.get(name) ?? 0) + memos);
+}, { reconciledOnly: report });
+
+source.roots().forEach(root => visit(root, false));
+const stop = source.observe({ onCommit: root => visit(root, true) });
+```
+
+To re-render covered components once with equal inputs, as a stability check
+does, run `rerenderScope` inside react-dom's `flushSync`, with a class component
+as the trigger:
+
+```js
+const trigger = findClassComponentFiber(root);
+flushSync(() => rerenderScope(root, { focus: 'Checkout' }, {
+  fiber: trigger, schedule: () => forceUpdateFiber(trigger),
+}));
 ```
 
 Nothing runs while no observer is attached: the source unhooks its handlers
-when the last observer leaves. While observed, `recordCommit` costs time in
-proportion to the components the commit rendered and their siblings, not to
-the size of the tree. It compares with the previous commit, so call it for
-every commit of the root. `record` walks the whole root and is safe to call at
-any time.
-
-### Stability check
-
-`createStabilityCheck` is a complete detector built only from these pieces. It
-waits for the covered components to stop rendering (`verificationDelay`, 100 ms
-by default), re-renders each of them once with equal inputs, and reports every
-hook whose dependencies changed in that one commit. Results are `stable`,
-`unstable` (with `effects`), `running` (the page had not settled), or `error`
-(nothing was measured, for example when no component matched).
-
-To cover a function component tree, wrap it in the `StabilityRender` from
-`@atlassian/chippy/detectors/react`, which imports `react` and `react-dom`:
-
-```jsx
-import { createStabilityRender } from '@atlassian/chippy/detectors/react';
-
-const { StabilityRender, checkStability } = createStabilityRender();
-root.render(<StabilityRender><App /></StabilityRender>);
-const result = await checkStability({ focus: 'Checkout', ignoreComponents: [/^Connect\(/] });
-```
-
-The wrapper re-renders its children with new but equal props, so an inline
-object passed down churns the child that depends on it. With `focus` or `tree`,
-only the matching components re-render and no props change, so React bails out
-and reports `do-effect` without `effect`. Without a wrapper, pass react-dom's
-`flushSync` to `createStabilityCheck({ flushSync }).check()`; it covers every
-mounted root but needs a class component in each root to trigger the
-re-render.
+when the last observer leaves. While observed, a `reconciledOnly` walk costs
+time in proportion to the components the commit rendered and their siblings,
+not to the size of the tree. It compares with the previous commit, so use it
+from `onCommit` for every commit of the root; a full walk is safe at any time.
 
 ## Connect a browser page to an agent
 

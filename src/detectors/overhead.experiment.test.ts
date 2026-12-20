@@ -2,8 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 
-// Measures what a stability check costs per React commit, against a bare
-// counter observer. Skipped in the normal suite; run it with
+// Measures what a hook-churn detector built from the primitives costs per
+// React commit, against a bare counter observer. Skipped in the normal suite; run it with
 // CHIPPY_BENCH=1 npx vitest run --project unit src/detectors/overhead.experiment.test.ts
 const app = `
 import '${join(process.cwd(), '.agents/skills/chippy/extension/devtools-hook-shim.js')}';
@@ -72,31 +72,45 @@ it.skipIf(!process.env.CHIPPY_BENCH)('per-commit overhead', () => {
     };
 
     let counter = 0;
-    const recorder = () => { const r = detectors.createHookRecorder(); r.baseline(fiberRoot); return (root: any) => r.record(root); };
+    // Snapshot every covered fiber, then compare each one that rendered since.
+    const churnObserver = (reconciledOnly: boolean) => () => {
+      const seen = new WeakMap<object, any>();
+      const visit = (root: any, report: boolean) => detectors.walkScope(root, {}, (fiber: any) => {
+        const previous = seen.get(fiber) ?? (fiber.alternate && seen.get(fiber.alternate));
+        if (previous && !detectors.didRenderSince(previous, fiber)) return;
+        const snapshot = detectors.snapshotHooks(fiber);
+        seen.set(fiber, snapshot);
+        if (fiber.alternate) seen.set(fiber.alternate, snapshot);
+        if (report && previous) detectors.findHookChurn(previous, fiber);
+      }, { reconciledOnly: report && reconciledOnly });
+      visit(fiberRoot, false);
+      return (root: any) => visit(root, true);
+    };
+    const fullChurn = churnObserver(false);
     const walkOnly = () => (root: any) => detectors.walkScope(root, {}, () => {});
     let prunedVisits = 0;
     const prunedWalk = () => (root: any) => {
       prunedVisits = 0;
       detectors.walkScope(root, {}, () => { prunedVisits += 1; }, { reconciledOnly: true });
     };
-    const recordCommit = () => { const r = detectors.createHookRecorder(); r.baseline(fiberRoot); return (root: any) => r.recordCommit(root); };
+    const recordCommit = churnObserver(true);
     const commits = n >= 5000 ? 40 : 200;
     // One component renders per commit.
     run('1 render: no observer', bump, null, commits);
     run('1 render: counter', bump, () => () => { counter += 1; }, commits);
     run('1 render: walkScope only', bump, walkOnly, commits);
-    run('1 render: recorder.record', bump, recorder, commits);
+    run('1 render: churn, full walk', bump, fullChurn, commits);
     run('1 render: walkScope reconciledOnly', bump, prunedWalk, commits);
     rows.push(`      reconciledOnly visited ${prunedVisits} components with hooks`);
-    run('1 render: recorder.recordCommit', bump, recordCommit, commits);
+    run('1 render: churn, reconciledOnly', bump, recordCommit, commits);
     // Every leaf renders with equal props: no churn to report.
     run('equal render: no observer', bumpEqual, null, commits / 4);
-    run('equal render: recorder.recordCommit', bumpEqual, recordCommit, commits / 4);
+    run('equal render: churn, reconciledOnly', bumpEqual, recordCommit, commits / 4);
     // Every leaf renders with new props: three churns each.
     run('all render: no observer', bumpAll, null, commits / 4);
     run('all render: counter', bumpAll, () => () => { counter += 1; }, commits / 4);
-    run('all render: recorder.record', bumpAll, recorder, commits / 4);
-    run('all render: recorder.recordCommit', bumpAll, recordCommit, commits / 4);
+    run('all render: churn, full walk', bumpAll, fullChurn, commits / 4);
+    run('all render: churn, reconciledOnly', bumpAll, recordCommit, commits / 4);
     flushSync(() => root.unmount());
     container.remove();
     expect(counter).toBeGreaterThan(0);

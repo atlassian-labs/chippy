@@ -1,9 +1,9 @@
+import { isComponentFiber } from '../avalanche/internals';
 import {
   type ComponentTarget,
   type Fiber,
   type FiberRoot,
   getFirstHook,
-  isComponentFiber,
   isHiddenBoundary,
   matchesComponent,
 } from './fiber';
@@ -54,7 +54,7 @@ export function walkScope(
       visit(fiber, owner);
     }
     const childInAnchor = inAnchor || fiber === anchor || fiber.alternate === anchor;
-    const childOwner = isComponentFiber(fiber) ? fiber : owner;
+    const childOwner = isComponentFiber(fiber.tag) ? fiber : owner;
     // The fiber itself is still visited above: one that renders no children keeps `child === null`.
     const reused = reconciledOnly && fiber.alternate != null && fiber.child === fiber.alternate.child;
     for (let child = skipped || reused ? null : fiber.child; child; child = child.sibling) {

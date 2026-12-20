@@ -44,10 +44,6 @@
       "types": "./lib/types/package/detectors.d.ts",
       "import": "./lib/detectors.js"
     },
-    "./detectors/react": {
-      "types": "./lib/types/package/detectors-react.d.ts",
-      "import": "./lib/detectors-react.js"
-    },
     "./plugin": {
       "types": "./lib/types/package/plugin.d.ts",
       "import": "./lib/plugin.js"

@@ -17,15 +17,14 @@ await build({
     browser: 'src/package/browser.ts',
     plugin: 'src/package/plugin.ts',
     detectors: 'src/package/detectors.ts',
-    'detectors-react': 'src/package/detectors-react.ts',
     bootstrap: '.agents/skills/chippy/extension/devtools-hook-shim.js',
   },
   outdir: output, bundle: true, format: 'esm', platform: 'browser', target: 'es2022',
-  sourcemap: true, external: ['react', 'react-dom'],
+  sourcemap: true, external: ['react'],
 });
 execFileSync(join(root, 'node_modules/.bin/tsc'), [
   'src/package/avalanche.ts', 'src/package/browser.ts', 'src/package/plugin.ts',
-  'src/package/detectors.ts', 'src/package/detectors-react.ts',
+  'src/package/detectors.ts',
   '--declaration', '--emitDeclarationOnly', '--noCheck', '--skipLibCheck', '--rootDir', 'src',
   '--target', 'ES2022', '--module', 'ESNext', '--moduleResolution', 'Bundler',
   '--jsx', 'react-jsx', '--esModuleInterop', '--outDir', join(output, 'types'),

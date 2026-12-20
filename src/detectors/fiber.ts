@@ -1,28 +1,50 @@
 // The parts of React's internal fiber that detectors read or write, and the
 // structural helpers every detector needs. Shapes are shared by React 18 and 19.
+import { readComponentName } from '../chippy-bridge/component-origin';
 
-/** A React fiber, reduced to the fields detectors read or write. */
+/**
+ * A React fiber, reduced to the fields Chippy's helpers read or write. Value
+ * fields are `any` so one fiber type is accepted by every helper this module
+ * exports, whichever slice of the fiber each one reads.
+ */
 export type Fiber = {
   tag: number;
+  key: string | null;
   elementType: any;
   type: any;
-  stateNode: unknown;
+  stateNode: any;
   /** The first hook for function components, the state for class components. */
-  memoizedState: unknown;
+  memoizedState: any;
+  memoizedProps: any;
+  pendingProps: any;
   /** For function components, holds the effects that run in the next commit. */
-  updateQueue: unknown;
+  updateQueue: any;
+  flags: number;
+  subtreeFlags: number;
   lanes: number;
   childLanes: number;
+  index: number;
   alternate: Fiber | null;
   return: Fiber | null;
   child: Fiber | null;
   sibling: Fiber | null;
+  deletions?: Fiber[] | null;
+  /** The contexts this fiber read during its last render. */
+  dependencies?: any;
+  /** Development builds only. */
+  _debugOwner?: Fiber | null;
+  _debugSource?: any;
+  _debugStack?: any;
+  _debugHookTypes?: string[];
 };
 
 /** One entry in a function component's hook list. */
 export type Hook = {
-  memoizedState: unknown;
-  queue: unknown;
+  memoizedState: any;
+  baseState: any;
+  baseQueue: any;
+  /** The update queue of `useState`, `useReducer`, and `useSyncExternalStore`; null otherwise. */
+  queue: any;
   next: Hook | null;
 };
 
@@ -34,11 +56,16 @@ export type FiberRoot = {
 /** A component, or its display name, that a detector option points at. */
 export type ComponentTarget = string | ((...args: any[]) => unknown) | object;
 
-/** Fiber tags detectors depend on. Stable across React 18 and 19. */
+/** Fiber tags that are stable across React 18 and 19. */
 export const FIBER_TAG = {
   FunctionComponent: 0,
   ClassComponent: 1,
+  HostRoot: 3,
+  HostComponent: 5,
+  HostText: 6,
+  ContextProvider: 10,
   ForwardRef: 11,
+  SuspenseComponent: 13,
   MemoComponent: 14,
   SimpleMemoComponent: 15,
   Offscreen: 22,
@@ -60,37 +87,6 @@ export function getFirstHook(fiber: Fiber): Hook | null {
   return isHook(fiber.memoizedState) ? fiber.memoizedState : null;
 }
 
-/** Whether the fiber renders a component rather than a host element, text, or React internals. */
-export function isComponentFiber(fiber: Fiber): boolean {
-  return fiber.elementType != null && typeof fiber.elementType !== 'string';
-}
-
-/** The display name of a component type, unwrapping `memo` and `forwardRef`. */
-export function getComponentTypeName(component: any): string {
-  if (!component) return '!host node';
-  const name = component.displayName || component.name;
-  if (typeof name === 'string' && name) return name;
-  if (component.render) return getComponentTypeName(component.render);
-  if (component.type) return getComponentTypeName(component.type);
-  return typeof component === 'function' ? 'unnamed' : 'unknown';
-}
-
-/** The display name of a fiber's component, or `root` for null. */
-export function getFiberName(fiber: Fiber | null): string {
-  if (!fiber) return 'root';
-  const name = getComponentTypeName(fiber.elementType);
-  // `React.lazy` components expose a name only once resolved, on `fiber.type`.
-  return name === 'unknown' ? getComponentTypeName(fiber.type) : name;
-}
-
-/** The closest component fiber above `fiber`, or null at the root. */
-export function getOwnerFiber(fiber: Fiber): Fiber | null {
-  for (let parent = fiber.return; parent; parent = parent.return) {
-    if (isComponentFiber(parent)) return parent;
-  }
-  return null;
-}
-
 /** Whether `name` contains a string matcher or satisfies a regular expression. */
 export function matchesName(matcher: string | RegExp, name: string): boolean {
   if (typeof matcher === 'string') return name.includes(matcher);
@@ -98,10 +94,11 @@ export function matchesName(matcher: string | RegExp, name: string): boolean {
 }
 
 const isTarget = (target: unknown, type: unknown): boolean =>
-  typeof target === 'string' ? target === getComponentTypeName(type) : target === type;
+  typeof target === 'string' ? target === readComponentName(type) : target === type;
 
 const rendersTarget = (target: unknown, fiber: Fiber): boolean =>
-  isComponentFiber(fiber) && (isTarget(target, fiber.elementType) || isTarget(target, fiber.type));
+  fiber.elementType != null && typeof fiber.elementType !== 'string' &&
+  (isTarget(target, fiber.elementType) || isTarget(target, fiber.type));
 
 /** Whether a fiber renders `target`, given as a component or its exact display name. */
 export function matchesComponent(target: ComponentTarget, fiber: Fiber): boolean {

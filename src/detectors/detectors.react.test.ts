@@ -8,7 +8,6 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 const app = `
 import '${join(process.cwd(), '.agents/skills/chippy/extension/devtools-hook-shim.js')}';
 import * as detectors from '${join(process.cwd(), 'src/detectors/index.ts')}';
-import { createStabilityRender } from '${join(process.cwd(), 'src/detectors/stability/stability-render.tsx')}';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -46,7 +45,7 @@ function Ticking() {
   return null;
 }
 class Shell extends React.Component { render() { return this.props.children; } }
-window.__fixture = { detectors, createStabilityRender, React, h, createRoot, flushSync,
+window.__fixture = { detectors, React, h, createRoot, flushSync,
   components: { ChurningHooks, StableHooks, InlineOptions, MemoChurning, Remounting, Ticking, Shell, PropDependent } };
 `;
 
@@ -95,91 +94,45 @@ function load(name: string) {
   return { ...fixture, mount };
 }
 
-const summarise = (result: any) =>
-  result.type === 'unstable' || result.type === 'running'
-    ? result.effects.map((effect: any) => `${effect.type}@${effect.at}`).sort()
-    : [];
+type Detectors = typeof import('./index');
+
+// A small detector built from the primitives: remember each covered fiber's
+// hook snapshot and report the components that rendered since, with churn.
+function createRecorder(d: Detectors, scope: import('./index').Scope = {}) {
+  const seen = new WeakMap<object, import('./index').HookSnapshot>();
+  const visit = (root: import('./index').FiberRoot, report: boolean, reconciledOnly = false) => {
+    const renders: Array<{ name: string; churn: import('./index').HookChurn[] }> = [];
+    d.walkScope(root, scope, fiber => {
+      const previous = seen.get(fiber) ?? (fiber.alternate ? seen.get(fiber.alternate) : undefined);
+      if (previous && !d.didRenderSince(previous, fiber)) return;
+      const snapshot = d.snapshotHooks(fiber);
+      seen.set(fiber, snapshot);
+      if (fiber.alternate) seen.set(fiber.alternate, snapshot);
+      if (report) renders.push({ name: d.getComponentName(fiber), churn: previous ? d.findHookChurn(previous, fiber) : [] });
+    }, { reconciledOnly });
+    return renders;
+  };
+  return {
+    baseline: (root: import('./index').FiberRoot) => { visit(root, false); },
+    record: (root: import('./index').FiberRoot) => visit(root, true),
+    recordCommit: (root: import('./index').FiberRoot) => visit(root, true, true),
+  };
+}
+
+const churnTypes = (renders: Array<{ name: string; churn: Array<{ type: string }> }>) =>
+  renders.flatMap(render => render.churn.map(churn => `${churn.type}@${render.name}`)).sort();
 
 describe.each(variants.map(([name]) => name))('%s', (name) => {
-  it('reports hooks whose dependencies change on an equal re-render', async () => {
-    const { h, mount, createStabilityRender, components: c } = load(name);
-    const { StabilityRender, checkStability } = createStabilityRender();
-    mount(h(StabilityRender, null, h(c.ChurningHooks), h(c.StableHooks, { value: 1 })));
-    const result = await checkStability({ verificationDelay: 5 });
-    expect(result.type).toBe('unstable');
-    expect(summarise(result)).toEqual(['callback@ChurningHooks', 'do-effect@ChurningHooks', 'effect@ChurningHooks', 'memo@ChurningHooks']);
-    expect(result.effects.find((e: any) => e.type === 'memo').event.deps.diff).toHaveProperty('0');
-  });
-
-  it('reports stable for a tree whose hooks keep their dependencies', async () => {
-    const { h, mount, createStabilityRender, components: c } = load(name);
-    const { StabilityRender, checkStability } = createStabilityRender();
-    mount(h(StabilityRender, null, h(c.StableHooks, { value: 1 })));
-    expect(await checkStability({ verificationDelay: 5 })).toEqual({ type: 'stable' });
-  });
-
-  it('cascades new props so an inline object prop churns its consumer', async () => {
-    const { h, mount, createStabilityRender, components: c } = load(name);
-    const { StabilityRender, checkStability } = createStabilityRender();
-    mount(h(StabilityRender, null, h(c.InlineOptions)));
-    const result = await checkStability({ verificationDelay: 5 });
-    expect(summarise(result)).toContain('do-effect@PropDependent');
-    expect(result.effects[0].event.parentLocation).toBe('InlineOptions');
-  });
-
-  it('narrows to a focused component and finds memo children', async () => {
-    const { h, mount, createStabilityRender, components: c } = load(name);
-    const { StabilityRender, checkStability } = createStabilityRender();
-    mount(h(StabilityRender, null, h(c.MemoChurning), h(c.InlineOptions)));
-    const result = await checkStability({ verificationDelay: 5, focus: 'ChurningHooks' });
-    // A focused re-render hands no new props, so React bails out and runs no effect.
-    expect(summarise(result)).toEqual(['callback@ChurningHooks', 'do-effect@ChurningHooks', 'memo@ChurningHooks']);
-    expect(await checkStability({ verificationDelay: 5, tree: 'Nothing' })).toMatchObject({ type: 'error' });
-  });
-
-  it('reports an unmount when a re-render replaces a component', async () => {
-    const { h, mount, createStabilityRender, components: c } = load(name);
-    const { StabilityRender, checkStability } = createStabilityRender();
-    mount(h(StabilityRender, null, h(c.Remounting)));
-    const result = await checkStability({ verificationDelay: 5 });
-    expect(summarise(result)).toContain('unmount@Keyed');
-  });
-
-  it('reports running while a component keeps rendering', async () => {
-    const { h, mount, createStabilityRender, components: c } = load(name);
-    const { StabilityRender, checkStability } = createStabilityRender();
-    mount(h(StabilityRender, null, h(c.Ticking)));
-    const result = await checkStability({ verificationDelay: 20 });
-    expect(result).toMatchObject({ type: 'running', rendered: ['Ticking'] });
-  });
-
-  it('checks a whole page through a class component without a wrapper', async () => {
-    const { h, mount, detectors, flushSync, components: c } = load(name);
-    mount(h(c.Shell, null, h(c.ChurningHooks), h(c.StableHooks, { value: 1 })));
-    const { check } = detectors.createStabilityCheck({ flushSync });
-    const result = await check({ verificationDelay: 5, ignoreComponents: [/^Stable/] });
-    expect(summarise(result)).toEqual(['callback@ChurningHooks', 'do-effect@ChurningHooks', 'memo@ChurningHooks']);
-  });
-
-  it('refuses a root it cannot re-render instead of calling it stable', async () => {
-    const { h, mount, detectors, flushSync, components: c } = load(name);
-    mount(h(c.ChurningHooks));
-    const result = await detectors.createStabilityCheck({ flushSync }).check({ verificationDelay: 5 });
-    expect(result.type).toBe('error');
-    expect(String(result.error)).toContain('cannot re-render the root containing ChurningHooks');
-  });
-
-  it('builds a custom detector from the commit source and hook recorder', () => {
+  it('builds a custom detector from the commit source and hook snapshots', () => {
     const { h, mount, detectors, flushSync, React, components: c } = load(name);
-    // A custom detector: count, per component, renders whose memo values were rebuilt.
     const source = detectors.connectReactDevTools();
-    const recorder = detectors.createHookRecorder({ tree: 'Shell' });
+    const recorder = createRecorder(detectors, { tree: 'Shell' });
     const rebuilt = new Map<string, number>();
     for (const root of source.roots()) recorder.baseline(root);
     const stop = source.observe({
       onCommit: (root: any) => {
         for (const render of recorder.record(root)) {
-          const memos = render.churn.filter((churn: any) => churn.type === 'memo').length;
+          const memos = render.churn.filter(churn => churn.type === 'memo').length;
           if (memos) rebuilt.set(render.name, (rebuilt.get(render.name) ?? 0) + memos);
         }
       },
@@ -197,11 +150,52 @@ describe.each(variants.map(([name]) => name))('%s', (name) => {
     expect(Object.fromEntries(rebuilt)).toEqual({ ChurningHooks: 2 });
   });
 
-  it('recordCommit reports the same renders as a full walk', () => {
+  it('reports scheduled effects for new props and inline object props', () => {
     const { h, mount, detectors, flushSync, React, components: c } = load(name);
     const source = detectors.connectReactDevTools();
-    const full = detectors.createHookRecorder();
-    const pruned = detectors.createHookRecorder();
+    const recorder = createRecorder(detectors);
+    let bump: () => void = () => {};
+    function Parent() {
+      const [, setCount] = React.useState(0);
+      bump = () => setCount((n: number) => n + 1);
+      return h('div', null, h(c.ChurningHooks), h(c.StableHooks, { value: 1 }), h(c.InlineOptions));
+    }
+    mount(h(Parent));
+    for (const root of source.roots()) recorder.baseline(root);
+    const renders: any[] = [];
+    const stop = source.observe({ onCommit: (root: any) => renders.push(...recorder.recordCommit(root)) });
+    flushSync(() => bump());
+    stop();
+    expect(churnTypes(renders)).toEqual([
+      'callback@ChurningHooks', 'do-effect@ChurningHooks', 'do-effect@PropDependent',
+      'effect@ChurningHooks', 'effect@PropDependent', 'memo@ChurningHooks',
+    ]);
+  });
+
+  it('re-renders a scope through lane marking, with production React too', () => {
+    const { h, mount, detectors, flushSync, components: c } = load(name);
+    mount(h(c.Shell, null, h(c.MemoChurning), h(c.StableHooks, { value: 1 })));
+    const [root] = detectors.connectReactDevTools().roots();
+    const recorder = createRecorder(detectors);
+    recorder.baseline(root);
+    const trigger = detectors.findClassComponentFiber(root)!;
+    expect(detectors.getComponentName(trigger)).toBe('Shell');
+    let marked = 0;
+    flushSync(() => {
+      marked = detectors.rerenderScope(root, { focus: 'ChurningHooks' }, {
+        fiber: trigger, schedule: () => detectors.forceUpdateFiber(trigger),
+      });
+    });
+    expect(marked).toBe(1);
+    // A marked re-render hands no new props, so React bails out and runs no effect.
+    expect(churnTypes(recorder.record(root))).toEqual(['callback@ChurningHooks', 'do-effect@ChurningHooks', 'memo@ChurningHooks']);
+  });
+
+  it('a reconciled-only walk reports the same renders as a full walk', () => {
+    const { h, mount, detectors, flushSync, React, components: c } = load(name);
+    const source = detectors.connectReactDevTools();
+    const full = createRecorder(detectors);
+    const pruned = createRecorder(detectors);
     const renders = { full: [] as string[], pruned: [] as string[] };
     const Theme = React.createContext(0);
     let setTheme: (value: number) => void = () => {};
@@ -223,8 +217,8 @@ describe.each(variants.map(([name]) => name))('%s', (name) => {
     for (const root of source.roots()) { full.baseline(root); pruned.baseline(root); }
     const stop = source.observe({
       onCommit: (root: any) => {
-        renders.full.push(full.record(root).map((r: any) => r.name).sort().join());
-        renders.pruned.push(pruned.recordCommit(root).map((r: any) => r.name).sort().join());
+        renders.full.push(full.record(root).map(r => r.name).sort().join());
+        renders.pruned.push(pruned.recordCommit(root).map(r => r.name).sort().join());
       },
     });
     flushSync(() => setTheme(1));
@@ -238,5 +232,53 @@ describe.each(variants.map(([name]) => name))('%s', (name) => {
       'Deep,StableHooks',
       'App,ChurningHooks,Deep,StableHooks,StableHooks',
     ]);
+  });
+
+  it("composes Chippy's fiber helpers on a committed tree", () => {
+    const { h, mount, detectors, flushSync, React, components: c } = load(name);
+    let bump: () => void = () => {};
+    function Parent() {
+      const [count, setCount] = React.useState(0);
+      bump = () => setCount((n: number) => n + 1);
+      return h(c.Shell, null, h('button', { 'data-testid': 'go' }, String(count)), h(c.ChurningHooks));
+    }
+    mount(h(Parent));
+    const source = detectors.connectReactDevTools();
+    const [root] = source.roots();
+    const commits: Array<{ work: import('./index').FiberWork; thrashed: string[] }> = [];
+    const stop = source.observe({
+      onCommit: (committed: any) => {
+        const thrashed: string[] = [];
+        detectors.walkScope(committed, {}, fiber => {
+          const result = detectors.detectHookThrashing(fiber.alternate?.memoizedState ?? null, fiber.memoizedState, 'all');
+          if (fiber.alternate && result.memos.length) thrashed.push(detectors.getComponentName(fiber));
+        }, { reconciledOnly: true });
+        commits.push({ work: detectors.countFiberWork(committed.current), thrashed });
+      },
+    });
+    flushSync(() => bump());
+    stop();
+    expect(commits).toHaveLength(1);
+    expect(commits[0].thrashed).toEqual(['ChurningHooks']);
+    expect(commits[0].work.visited).toBeGreaterThan(0);
+
+    const button = document.querySelector('[data-testid="go"]')!;
+    const host = detectors.getFiber(button)!;
+    expect(detectors.getFiberDomNode(host)).toBe(button);
+    expect(detectors.getReturnComponentFibers(host).map(f => detectors.getComponentName(f))).toEqual(['Shell', 'Parent']);
+    expect(detectors.describeNodeOwner(button)).toMatchObject({ element: 'button', testId: 'go', component: 'Shell' });
+    const owner = detectors.getNearestComponent(button)!;
+    expect(detectors.describeComponent(owner)).toMatchObject({ name: 'Shell' });
+    expect(detectors.matchesComponent(c.Shell, owner)).toBe(true);
+    expect(detectors.findHookOwner(source.roots(), owner.alternate?.memoizedState ?? Symbol('none'))).toBeNull();
+
+    const capture = (portable: boolean) => detectors.captureFiberState({ portable }, {
+      getRootFibers: () => source.roots().map(r => r.current),
+      getDisplayName: fiber => detectors.getComponentName(fiber as import('./index').Fiber),
+    });
+    const before = capture(true);
+    flushSync(() => bump());
+    const diff = detectors.compareFiberStates(before, capture(true));
+    expect(diff).toMatchObject({ ok: true });
   });
 });

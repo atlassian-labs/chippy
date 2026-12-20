@@ -21,8 +21,9 @@ afterEach(() => { delete g.__REACT_DEVTOOLS_GLOBAL_HOOK__; });
 
 function fiber(partial: Partial<Fiber> = {}): Fiber {
   return {
-    tag: 0, elementType: null, type: null, stateNode: null, memoizedState: null, updateQueue: null,
-    lanes: 0, childLanes: 0, alternate: null, return: null, child: null, sibling: null, ...partial,
+    tag: 0, key: null, elementType: null, type: null, stateNode: null, memoizedState: null, memoizedProps: null,
+    pendingProps: null, updateQueue: null, flags: 0, subtreeFlags: 0, lanes: 0, childLanes: 0, index: 0,
+    alternate: null, return: null, child: null, sibling: null, ...partial,
   };
 }
 

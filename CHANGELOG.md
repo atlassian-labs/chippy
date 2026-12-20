@@ -28,16 +28,15 @@ must stay compatible with the extension version in the store.
 
 ### Added
 
-- `@atlassian/chippy/detectors`: the pieces for building your own React
-  runtime detectors. A commit source over the DevTools hook, scoped fiber
-  walks, hook classification and churn, a hook snapshot recorder, and forced
+- `@atlassian/chippy/detectors`: Chippy's low-level React runtime helpers,
+  published so you can build the detectors you need. It includes a commit
+  source over the DevTools hook and scoped fiber walks that can skip reused
+  subtrees. It also exports the fiber, DOM, owner, name, source, and boundary
+  helpers Chippy uses internally, plus commit-work counting, hook
+  classification, churn and replay, prop and state capture, and forced
   re-renders that work with production React 18 and 19. Nothing runs while no
-  observer is attached, and per-commit recording costs time in proportion to
-  the components that rendered, not to the size of the tree. `createStabilityCheck`
-  is a complete detector built from them that reports `useMemo`,
-  `useCallback`, and `useEffect` dependencies that change on an equal
-  re-render. `@atlassian/chippy/detectors/react` adds a `StabilityRender`
-  wrapper. Package 1.2.0.
+  observer is attached. Every helper accepts one exported `Fiber` type.
+  Package 1.2.0.
 - Avalanche counts the work React did in each commit, not only the components
   that re-rendered: `commitStats[N]` gains `visitedFibers`, `bailouts` (components
   React visited without re-rendering), `visitedHostFibers`, and `hostUpdates` at
