@@ -16,6 +16,7 @@ await build({
     avalanche: 'src/package/avalanche.ts',
     browser: 'src/package/browser.ts',
     plugin: 'src/package/plugin.ts',
+    detectors: 'src/package/detectors.ts',
     bootstrap: '.agents/skills/chippy/extension/devtools-hook-shim.js',
   },
   outdir: output, bundle: true, format: 'esm', platform: 'browser', target: 'es2022',
@@ -23,6 +24,7 @@ await build({
 });
 execFileSync(join(root, 'node_modules/.bin/tsc'), [
   'src/package/avalanche.ts', 'src/package/browser.ts', 'src/package/plugin.ts',
+  'src/package/detectors.ts',
   '--declaration', '--emitDeclarationOnly', '--noCheck', '--skipLibCheck', '--rootDir', 'src',
   '--target', 'ES2022', '--module', 'ESNext', '--moduleResolution', 'Bundler',
   '--jsx', 'react-jsx', '--esModuleInterop', '--outDir', join(output, 'types'),
