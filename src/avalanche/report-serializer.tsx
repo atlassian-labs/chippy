@@ -57,7 +57,8 @@ export type NetworkRequestDTO = NetworkRequest;
 
 /**
  * Commit stats tuple: [collateral, sources, restarts, performedWork, effects, memos, callbacks,
- * contextUpdates, unmountedComponents, unmountedSubtrees]. Mirrors CommitStats in reporter.tsx.
+ * contextUpdates, unmountedComponents, unmountedSubtrees, visitedFibers, bailouts, visitedHostFibers,
+ * hostUpdates]. Mirrors CommitStats in reporter.tsx.
  */
 export type CommitStatsDTO = [
   collateral: number,
@@ -70,6 +71,10 @@ export type CommitStatsDTO = [
   contextUpdates: number,
   unmountedComponents: number,
   unmountedSubtrees: number,
+  visitedFibers: number,
+  bailouts: number,
+  visitedHostFibers: number,
+  hostUpdates: number,
 ];
 
 /**

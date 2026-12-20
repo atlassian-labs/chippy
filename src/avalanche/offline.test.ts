@@ -177,7 +177,7 @@ describe('offline Avalanche analysis', () => {
       const exported = evalAvalanche({ action: 'export' }, { report: () => detector!.report() as any }, null) as any;
       expect(exported.payload.perfEntries).toEqual([expect.objectContaining({ id: 1, entryType: 'mark', name: 'ready' })]);
       expect(exported.payload.meta.perf).toMatchObject({ enabled: true, observed: ['mark', 'long-animation-frame'], entries: 1 });
-      expect(exported.payload.meta.version).toBe(10);
+      expect(exported.payload.meta.version).toBe(11);
     } finally {
       runtime.PerformanceObserver = previous;
     }

@@ -17,9 +17,9 @@ import { STORYBOOK_ORIGIN, STORYBOOK_PORT, assertChippyLabIdentity } from '../te
  *   - Suspense leaving fallback → suspenseByCommit entry with left=true
  *   - Suspense without delay → suspenseByCommit stays empty {}
  *   - Enter + leave are recorded in different commits
- *   - Regression: CommitStats always has exactly 10 positions
+ *   - Regression: CommitStats always has exactly 14 positions
  *   - Regression: report always carries suspenseByCommit (never undefined)
- *   - Regression: report version is 10
+ *   - Regression: report version is 11
  *   - A page fetch is recorded and linked to the commit its response scheduled; Chippy requests are excluded
  */
 
@@ -193,7 +193,7 @@ async function runScenario(
 // ---------------------------------------------------------------------------
 
 describe('Avalanche report shape — regression', () => {
-  it('commitStats entries have exactly 10 positions with non-negative numbers', async () => {
+  it('commitStats entries have exactly 14 positions with non-negative numbers', async () => {
     const page = await openAvalanchePage();
     try {
       const { commitStats } = await runScenario(
@@ -203,7 +203,7 @@ describe('Avalanche report shape — regression', () => {
       const entries = Object.values(commitStats);
       expect(entries.length).toBeGreaterThan(0);
       for (const stats of entries) {
-        expect(stats).toHaveLength(10);
+        expect(stats).toHaveLength(14);
         for (const v of stats) {
           expect(typeof v).toBe('number');
           expect(v).toBeGreaterThanOrEqual(0);
@@ -228,14 +228,14 @@ describe('Avalanche report shape — regression', () => {
     }
   }, 30000);
 
-  it('report version is 10', async () => {
+  it('report version is 11', async () => {
     const page = await openAvalanchePage();
     try {
       const { report } = await runScenario(
         page,
         `await new Promise(r => setTimeout(r, 100));`,
       );
-      expect(report.meta.version).toBe(10);
+      expect(report.meta.version).toBe(11);
     } finally {
       await page.close();
     }
