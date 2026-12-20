@@ -5,8 +5,10 @@
 // Those counts are the ground truth. Two counters read only the committed
 // fiber tree and must both match them: countFiberWork (child pointers) and a
 // port of Mark Erikson's identity-set counter (react-redux-benchmarks,
-// costmodel/app/countHook.js). The function names are those of react-dom 18.3.1, and the test
-// fails loudly if a React upgrade renames them.
+// costmodel/app/countHook.js). Every scenario runs on React 18.3.1 and on
+// React 19 (the react-19 / react-dom-19 dev packages). The patched function
+// names exist in both builds, and the test fails loudly if an upgrade renames
+// them.
 import type { ReactElement } from 'react';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
@@ -42,37 +44,53 @@ const loop: LoopCounts = { visited: 0, bailouts: 0, hostVisited: 0 };
 };
 
 const require = createRequire(import.meta.url);
-const React = require('react') as typeof import('react');
 
-function patch(source: string, find: string, replace: string): string {
-  if (!source.includes(find)) throw new Error(`react-dom no longer contains: ${find}`);
+function patch(source: string, find: RegExp, replace: (match: string) => string): string {
+  if (!find.test(source)) throw new Error(`react-dom no longer matches: ${find}`);
   return source.replace(find, replace);
 }
 
-function loadCountedReactDom() {
-  const path = require.resolve('react-dom').replace(/index\.js$/, 'cjs/react-dom.development.js');
+const BEGIN_WORK = /function beginWork\(\s*current,\s*workInProgress,\s*renderLanes\s*\)\s*\{/;
+const BAILOUT = /function bailoutOnAlreadyFinishedWork\(\s*current,\s*workInProgress,\s*renderLanes\s*\)\s*\{/;
+
+type Renderer = {
+  React: typeof import('react');
+  createRoot: (container: Element) => { render(element: ReactElement): void; unmount(): void };
+  flushSync: (fn: () => void) => void;
+};
+
+/**
+ * Loads a react-dom development build with counters in its work loop. The
+ * `react` and `react-dom` names inside the build resolve to the given
+ * packages, so React 19 runs against its own React.
+ */
+function loadCommonJs(path: string, source: string, names: Record<string, unknown>): any {
+  const buildRequire = createRequire(path);
+  const module = { exports: {} as any };
+  // eslint-disable-next-line no-new-func -- loads a CommonJS build with mapped package names
+  new Function('exports', 'require', 'module', '__filename', '__dirname', source)(
+    module.exports, (id: string) => names[id] ?? buildRequire(id), module, path, path.replace(/\/[^/]*$/, ''));
+  return module.exports;
+}
+
+function loadCountedRenderer(reactName: string, reactDomName: string, clientBuild: string): Renderer {
+  const React = require(reactName) as typeof import('react');
+  const cjs = require.resolve(reactDomName).replace(/index\.js$/, 'cjs/');
+  const domPath = `${cjs}react-dom.development.js`;
+  const ReactDOM = loadCommonJs(domPath, readFileSync(domPath, 'utf8'), { react: React });
+  const path = `${cjs}${clientBuild}`;
   let source = readFileSync(path, 'utf8');
-  source = patch(source,
-    'function beginWork(current, workInProgress, renderLanes) {',
-    'function beginWork(current, workInProgress, renderLanes) {\n  globalThis.__chippyWorkLoopCounts.begin(workInProgress);');
-  source = patch(source,
-    'function bailoutOnAlreadyFinishedWork(current, workInProgress, renderLanes) {',
-    'function bailoutOnAlreadyFinishedWork(current, workInProgress, renderLanes) {\n'
+  source = patch(source, BEGIN_WORK, (m) => `${m}\n  globalThis.__chippyWorkLoopCounts.begin(workInProgress);`);
+  source = patch(source, BAILOUT, (m) => 'function bailoutOnAlreadyFinishedWork(current, workInProgress, renderLanes) {\n'
     + '  var next = bailoutOnAlreadyFinishedWorkCounted(current, workInProgress, renderLanes);\n'
     + '  globalThis.__chippyWorkLoopCounts.bailout(workInProgress, next);\n'
     + '  return next;\n}\n'
-    + 'function bailoutOnAlreadyFinishedWorkCounted(current, workInProgress, renderLanes) {');
-  const module = { exports: {} as any };
-  // eslint-disable-next-line no-new-func -- loads the patched CommonJS build
-  new Function('exports', 'require', 'module', '__filename', '__dirname', source)(
-    module.exports, createRequire(path), module, path, path.replace(/\/[^/]*$/, ''));
-  return module.exports as { flushSync: (fn: () => void) => void } & typeof import('react-dom');
+    + m.replace('bailoutOnAlreadyFinishedWork', 'bailoutOnAlreadyFinishedWorkCounted'));
+  // React 18 has one build; React 19 splits the client from react-dom.
+  const client = path === domPath ? null : loadCommonJs(path, source, { react: React, 'react-dom': ReactDOM });
+  const counted = client ?? loadCommonJs(path, source, { react: React });
+  return { React, createRoot: counted.createRoot, flushSync: (client ? ReactDOM : counted).flushSync };
 }
-
-const ReactDOM = loadCountedReactDom();
-const { createRoot } = require('react-dom/client') as typeof import('react-dom/client');
-void createRoot; // the stock client entry is not used: it would load a second, uncounted react-dom
-const h = React.createElement;
 
 /**
  * Mark Erikson's method: a fiber that was not in the previous committed tree
@@ -107,7 +125,7 @@ function createIdentitySetCounter() {
 
 type Commit = { loop: LoopCounts; tree: FiberWork; identitySet: LoopCounts };
 
-function mount(element: ReactElement) {
+function mount(renderer: Renderer, element: ReactElement) {
   const commits: Commit[] = [];
   const identitySet = createIdentitySetCounter();
   (globalThis as any).__REACT_DEVTOOLS_GLOBAL_HOOK__.onCommitFiberRoot = (_id: number, root: { current: Fiber }) => {
@@ -116,9 +134,9 @@ function mount(element: ReactElement) {
   };
   loop.visited = 0; loop.bailouts = 0; loop.hostVisited = 0;
   const container = document.createElement('div');
-  const root = (ReactDOM as any).createRoot(container);
-  ReactDOM.flushSync(() => root.render(element));
-  return { commits, update: (fn: () => void) => ReactDOM.flushSync(fn), unmount: () => root.unmount() };
+  const root = renderer.createRoot(container);
+  renderer.flushSync(() => root.render(element));
+  return { commits, update: (fn: () => void) => renderer.flushSync(fn), unmount: () => renderer.flushSync(() => root.unmount()) };
 }
 
 function expectAgreement(commit: Commit) {
@@ -138,7 +156,20 @@ function createStore(size: number) {
   };
 }
 
-describe('countFiberWork and the identity-set counter against the React work loop', () => {
+const renderers: Array<[string, string, () => Renderer]> = [
+  ['React 18', '18.', () => loadCountedRenderer('react', 'react-dom', 'react-dom.development.js')],
+  ['React 19', '19.', () => loadCountedRenderer('react-19', 'react-dom-19', 'react-dom-client.development.js')],
+];
+
+describe.each(renderers)('countFiberWork and the identity-set counter against the %s work loop', (_name, version, load) => {
+  const renderer = load();
+  const React = renderer.React;
+  const h = React.createElement;
+
+  it('runs the intended React version', () => {
+    expect(React.version.startsWith(version)).toBe(true);
+  });
+
   it('agrees on a one-row store update in a flat list', () => {
     const N = 300;
     const store = createStore(N);
@@ -148,7 +179,7 @@ describe('countFiberWork and the identity-set counter against the React work loo
       return h('li', null, h(Cell, { value }));
     });
     const List = () => h('ul', null, Array.from({ length: N }, (_, i) => h(Row, { key: i, index: i })));
-    const app = mount(h(List));
+    const app = mount(renderer, h(List));
     app.update(() => store.bump(10));
     app.update(() => { store.bump(11); store.bump(12); });
     for (const commit of app.commits) expectAgreement(commit);
@@ -178,7 +209,7 @@ describe('countFiberWork and the identity-set counter against the React work loo
           h(Changing, { n: s.n }), h(Stable, { n: s.n }), h(WrappedCounter), h(MemoThemed),
           s.shown ? h('div', null, Array.from({ length: 20 }, (_, i) => h(Leaf, { key: i, n: i }))) : null));
     };
-    const app = mount(h(App));
+    const app = mount(renderer, h(App));
     app.update(() => set({ n: 1, theme: 'light', shown: true }));
     app.update(() => set({ n: 1, theme: 'dark', shown: true }));
     app.update(() => (globalThis as any).__bumpCounter());
